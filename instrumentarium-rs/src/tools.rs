@@ -1457,3 +1457,245 @@ pub fn load_prefix_rules() -> Vec<PrefixRule> {
 pub fn save_prefix_rules(rules: &[PrefixRule]) {
     let _ = atomic_write_json(&prefix_rules_path(), &rules);
 }
+
+/// Shared local installation engine used by both the GUI queue and the MCP server.
+/// Supports `.vstpack`/`.vstpack.zst`, `.exe`/`.msi` (with snapshot DNA tracking and
+/// silent-mode auto-detection), `.vst3`/`.clap`/`.dll`, and compressed archives
+/// (`.zip`, `.rar`, `.7z`, `.tar.*`).
+pub fn install_local_path<F: FnMut(&str)>(
+    wine_prefix: &Path,
+    path: &Path,
+    silent: bool,
+    auto_bridge: bool,
+    mut log: F,
+) -> Result<String, String> {
+    install_local_path_dyn(wine_prefix, path, silent, auto_bridge, &mut log)
+}
+
+fn install_local_path_dyn(
+    wine_prefix: &Path,
+    path: &Path,
+    silent: bool,
+    auto_bridge: bool,
+    log: &mut dyn FnMut(&str),
+) -> Result<String, String> {
+    if !path.exists() {
+        return Err(format!("Ruta no encontrada: {}", path.display()));
+    }
+    let item_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("archivo")
+        .to_string();
+    let lower = path.to_string_lossy().to_lowercase();
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    if ext == "vstpack" || lower.ends_with(".vstpack.zst") {
+        log("Restaurando paquete de migración .vstpack...");
+        crate::pack::restore_vstpack(path, wine_prefix)?;
+        return Ok(String::from("✓ Stack Restaurado"));
+    }
+
+    if ["zip", "rar", "7z", "tar", "gz", "xz", "bz2", "tgz"].contains(&ext.as_str()) {
+        let tmp_dir = effective_temp_dir().join(format!(
+            "instr_arch_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        log(&format!("Extrayendo archivo comprimido {}...", item_name));
+        extract_archive(path, &tmp_dir)?;
+        let mut found = Vec::new();
+        for entry in WalkDir::new(&tmp_dir).into_iter().filter_map(|e| e.ok()) {
+            let p = entry.path();
+            let p_ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let p_lower = p.to_string_lossy().to_lowercase();
+            if p_lower.ends_with(".vstpack.zst")
+                || (p.is_file()
+                    && ["exe", "msi", "dll", "clap", "vstpack"].contains(&p_ext.as_str()))
+                || p_ext == "vst3"
+            {
+                found.push(p.to_path_buf());
+            }
+        }
+        let mut ok_count = 0usize;
+        let mut last_err = None;
+        for f in found {
+            match install_local_path_dyn(wine_prefix, &f, silent, auto_bridge, log) {
+                Ok(_) => ok_count += 1,
+                Err(e) => {
+                    log(&format!("Error instalando {}: {}", f.display(), e));
+                    last_err = Some(e);
+                }
+            }
+        }
+        let _ = safe_remove_path(&tmp_dir);
+        if ok_count == 0 {
+            return Err(last_err.unwrap_or_else(|| {
+                String::from("No se encontraron instaladores ni plugins dentro del archivo")
+            }));
+        }
+        return Ok(format!("✓ {} item(s) instalados desde archivo", ok_count));
+    }
+
+    if ext == "exe" || ext == "msi" {
+        log("Tomando snapshot del prefijo antes de instalar...");
+        let before = take_prefix_snapshot(wine_prefix);
+        let cwd = path.parent();
+        let is_windows = cfg!(target_os = "windows");
+
+        let make_cmd = |silent_args: &[&str]| -> Command {
+            let mut cmd = if is_windows {
+                if ext == "msi" {
+                    let mut c = Command::new("msiexec");
+                    c.arg("/i").arg(path);
+                    c
+                } else {
+                    Command::new(path)
+                }
+            } else {
+                let mut c = Command::new(wine_bin());
+                c.env("WINEPREFIX", wine_prefix).env("WINEDEBUG", "-all");
+                if ext == "msi" {
+                    c.arg("msiexec").arg("/i").arg(path);
+                } else {
+                    c.arg(path);
+                }
+                c
+            };
+            for a in silent_args {
+                cmd.arg(a);
+            }
+            if let Some(dir) = cwd {
+                cmd.current_dir(dir);
+            }
+            cmd
+        };
+
+        let status = if silent {
+            let flags: &[&str] = if ext == "msi" {
+                log("Instalador MSI detectado. Flags: /qn");
+                &["/qn"]
+            } else {
+                let kind = detect_installer_type(path);
+                let args = kind.silent_args();
+                log(&format!(
+                    "Firma detectada: {}. Flags: {}",
+                    kind.label(),
+                    args.join(" ")
+                ));
+                args
+            };
+            let s = make_cmd(flags).status().map_err(|e| e.to_string())?;
+            if !s.success() {
+                log(&format!(
+                    "Instalación silenciosa falló ({}). Reintentando en modo interactivo...",
+                    s
+                ));
+                make_cmd(&[]).status().map_err(|e| e.to_string())?
+            } else {
+                s
+            }
+        } else {
+            log(&format!("Lanzando instalador interactivo: {}", item_name));
+            make_cmd(&[]).status().map_err(|e| e.to_string())?
+        };
+
+        sync_wineserver(wine_prefix);
+        let (new_files, reg) = diff_prefix_snapshot(wine_prefix, &before);
+        let file_paths: Vec<String> = new_files.into_iter().map(|(p, _, _, _)| p).collect();
+        let reg_lines: Vec<String> = reg.into_iter().map(|(r, _, _)| r).collect();
+        if !file_paths.is_empty() || !reg_lines.is_empty() {
+            let stem = clean_stem(path.file_stem().and_then(|s| s.to_str()).unwrap_or("installer"));
+            let receipt_path =
+                tracker_dir(wine_prefix).join(format!("{}_{}_{}.json", stem, ext, unix_now()));
+            let receipt = Receipt {
+                installer: item_name,
+                installed_at: serde_json::json!(unix_now()),
+                new_files: file_paths.clone(),
+                reg_lines_count: reg_lines.len(),
+                reg_diff: reg_lines.clone(),
+                source_repo: None,
+            };
+            let _ = atomic_write_json(&receipt_path, &receipt);
+            log(&format!(
+                "Recibo guardado: {} archivos, {} claves de registro",
+                file_paths.len(),
+                reg_lines.len()
+            ));
+        }
+        if status.success() {
+            return Ok(String::from("✓ Completado"));
+        }
+        return Err(format!("Código: {}", status));
+    }
+
+    let drive_c = get_drive_c_path(wine_prefix);
+    let dest_dir = match ext.as_str() {
+        "vst3" => drive_c.join("Program Files/Common Files/VST3"),
+        "clap" => drive_c.join("Program Files/Common Files/CLAP"),
+        "dll" => drive_c.join("Program Files/VSTPlugins"),
+        _ => return Err(format!("Formato no soportado: .{}", ext)),
+    };
+    fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
+    let dest = dest_dir.join(path.file_name().unwrap_or_default());
+    if dest.exists() {
+        safe_remove_path(&dest).map_err(|e| e.to_string())?;
+    }
+    if path.is_dir() {
+        for entry in WalkDir::new(path).into_iter().filter_map(|e| e.ok()) {
+            let p = entry.path();
+            let rel = p.strip_prefix(path).map_err(|e| e.to_string())?;
+            let target = dest.join(rel);
+            if p.is_dir() {
+                fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+            } else {
+                fs::copy(p, &target).map_err(|e| e.to_string())?;
+            }
+        }
+    } else {
+        fs::copy(path, &dest).map_err(|e| e.to_string())?;
+    }
+
+    let stem = clean_stem(path.file_stem().and_then(|s| s.to_str()).unwrap_or("plugin"));
+    let receipt_tag = if ext == "dll" { "vst2" } else { ext.as_str() };
+    let receipt_path =
+        tracker_dir(wine_prefix).join(format!("{}_{}_{}.json", stem, receipt_tag, unix_now()));
+    let mut tracked_files = Vec::new();
+    if dest.is_dir() {
+        for entry in WalkDir::new(&dest).into_iter().filter_map(|e| e.ok()) {
+            let p = entry.path();
+            if p.is_file() {
+                tracked_files.push(p.to_string_lossy().to_string());
+            }
+        }
+        if tracked_files.is_empty() {
+            tracked_files.push(dest.to_string_lossy().to_string());
+        }
+    } else {
+        tracked_files.push(dest.to_string_lossy().to_string());
+    }
+    let receipt = Receipt {
+        installer: item_name,
+        installed_at: serde_json::json!(unix_now()),
+        new_files: tracked_files,
+        reg_lines_count: 0,
+        reg_diff: Vec::new(),
+        source_repo: None,
+    };
+    atomic_write_json(&receipt_path, &receipt).map_err(|e| e.to_string())?;
+    #[cfg(not(target_os = "windows"))]
+    if auto_bridge {
+        let _ = create_linux_bridge(wine_prefix, &dest, &ext);
+    }
+    #[cfg(target_os = "windows")]
+    let _ = auto_bridge;
+    Ok(format!("✓ {} Instalado", ext.to_uppercase()))
+}

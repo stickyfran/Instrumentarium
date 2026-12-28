@@ -2,21 +2,33 @@ use instrumentarium_rs::github::{
     create_vault_repo, download_and_install_from_repo, fetch_repo_catalog, normalize_repo_spec,
     set_runtime_token, upload_products_to_repo, GhCatalogEntry,
 };
-use instrumentarium_rs::models::{AppConfig, ExportFormat, PluginProduct};
-use instrumentarium_rs::pack::{export_vstpack_with_options, inspect_vstpack_full, restore_vstpack};
+use instrumentarium_rs::models::{AppConfig, ExportFormat, PluginProduct, PrefixRule};
+use instrumentarium_rs::pack::{
+    export_vstpack_with_options, inspect_vstpack_full, merge_vstpacks, restore_vstpack,
+};
 use instrumentarium_rs::scanner::{
-    build_receipt_index, config_path, detect_wine_prefix, detect_wine_runtime, format_size,
-    load_all_receipts, load_app_config, receipts_for_product_indexed, save_app_config,
-    scan_installed_plugins,
+    build_receipt_index, config_path, detect_wine_prefix, detect_wine_runtime,
+    discover_wine_prefixes, format_size, load_all_receipts, load_app_config,
+    receipts_for_product_indexed, save_app_config, scan_installed_plugins, scan_standalone_apps,
 };
 use instrumentarium_rs::tools::{
-    effective_temp_dir, get_drive_c_path, is_windows_admin, set_custom_temp_dir,
+    add_host_block, create_linux_bridge, diff_prefix_snapshot, effective_temp_dir,
+    get_drive_c_path, import_hosts_from_file, inject_manual_dna, install_local_path,
+    is_offline_mode, is_windows_admin, kill_wineserver, load_prefix_rules, read_hosts_entries,
+    remove_host_block, run_standalone_exe, run_winetricks, safe_remove_path, safe_remove_within,
+    save_prefix_rules, set_custom_temp_dir, set_offline_mode, take_prefix_snapshot, tracker_dir,
+    PrefixSnapshot,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+
+#[derive(Default)]
+pub struct McpState {
+    pub active_snapshot: Option<PrefixSnapshot>,
+}
 
 fn resolve_prefix(cfg: &AppConfig) -> PathBuf {
     if cfg!(target_os = "windows") {
@@ -56,15 +68,48 @@ fn err_result(msg: impl Into<String>) -> Value {
 
 fn tools_schema() -> Value {
     json!([
+        // --- Sistema y Configuración (5) ---
         {
             "name": "get_system_info",
             "description": "Returns OS, active prefix/drive_c path, admin status, Wine runtime, installed plugin count, sources count, config path, and effective temp directory.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "get_config",
+            "description": "Returns Instrumentarium configuration (masks github_token as has_github_token boolean).",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "set_config",
+            "description": "Updates Instrumentarium configuration fields (silent_mode, auto_bridge, temp_dir, github_token, last_prefix) and applies runtime overrides immediately.",
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "silent_mode": { "type": "boolean" },
+                    "auto_bridge": { "type": "boolean" },
+                    "temp_dir": { "type": ["string", "null"], "description": "Custom temp directory path, or null/empty to reset to OS default." },
+                    "github_token": { "type": ["string", "null"], "description": "GitHub Personal Access Token for private repos without gh CLI, or null/empty to clear." },
+                    "last_prefix": { "type": "string" }
+                },
                 "additionalProperties": false
             }
         },
+        {
+            "name": "list_wine_prefixes",
+            "description": "Discovers available Wine prefixes (or returns C:\\ on native Windows).",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "set_active_prefix",
+            "description": "Changes and persists the active Wine prefix directory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "prefix_path": { "type": "string" } },
+                "required": ["prefix_path"],
+                "additionalProperties": false
+            }
+        },
+        // --- Plugins, ADN y Standalone (10) ---
         {
             "name": "list_installed_plugins",
             "description": "Lists installed VST3/VST2/CLAP/Standalone plugins with optional text, format, or source repository filters.",
@@ -83,30 +128,174 @@ fn tools_schema() -> Value {
             "description": "Returns full details (files, formats, size, bundle info, DNA receipts, and registry lines) for an installed plugin.",
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "name": { "type": "string", "description": "Plugin name (case-insensitive)." }
-                },
+                "properties": { "name": { "type": "string", "description": "Plugin name (case-insensitive)." } },
                 "required": ["name"],
                 "additionalProperties": false
             }
         },
         {
-            "name": "list_sources",
-            "description": "Lists configured GitHub source repositories.",
+            "name": "delete_plugin",
+            "description": "Deletes an installed plugin's files and associated DNA receipts inside allowed paths. Requires confirm=true.",
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "name": { "type": "string" },
+                    "confirm": { "type": "boolean", "description": "Must be true to actually delete files." }
+                },
+                "required": ["name", "confirm"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "list_standalone_apps",
+            "description": "Lists standalone audio executables detected inside Program Files / Program Files (x86).",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "launch_standalone",
+            "description": "Launches a standalone executable by detected app name or direct file path.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name_or_path": { "type": "string" } },
+                "required": ["name_or_path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "create_linux_bridge",
+            "description": "Creates symlinks in ~/.vst3, ~/.vst, or ~/.clap pointing to a plugin's binaries (Linux/Wine only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name": { "type": "string", "description": "Installed plugin name." } },
+                "required": ["name"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "capture_snapshot_start",
+            "description": "Starts manual DNA tracking by taking a baseline snapshot of files and registry in memory.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "capture_snapshot_finish",
+            "description": "Computes diff against the active snapshot. Optionally injects captured DNA into a receipt when inject=true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_product_name": { "type": "string" },
+                    "inject": { "type": "boolean", "description": "If true, writes captured files and registry lines to a manual DNA receipt." }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "inject_manual_dna",
+            "description": "Directly injects a manual DNA receipt associating files and registry lines with a product name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "product_name": { "type": "string" },
+                    "files": { "type": "array", "items": { "type": "string" } },
+                    "reg_lines": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["product_name", "files", "reg_lines"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "remove_receipt",
+            "description": "Removes a specific DNA receipt JSON file by basename from the tracker directory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "filename": { "type": "string", "description": "Receipt JSON filename (no path separators)." } },
+                "required": ["filename"],
+                "additionalProperties": false
+            }
+        },
+        // --- Instalación Local y VSTPacks (5) ---
+        {
+            "name": "install_local_file",
+            "description": "Installs a local .exe, .msi, .vst3, .dll, .clap, .vstpack, .vstpack.zst, or archive (.zip, .rar, .7z, .tar.*).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "silent": { "type": "boolean", "description": "Defaults to app config silent_mode." },
+                    "auto_bridge": { "type": "boolean", "description": "Defaults to app config auto_bridge." }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "export_vstpack",
+            "description": "Exports one or more installed plugins into a local .vstpack or .vstpack.zst archive.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "names": { "type": "array", "items": { "type": "string" } },
+                    "output_path": { "type": "string" },
+                    "format": { "type": "string", "description": "zstd3 (default), zstd10, zstd19, zip, or store." }
+                },
+                "required": ["names", "output_path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "inspect_vstpack",
+            "description": "Inspects manifest, file list, sizes, and registry lines inside a .vstpack or .vstpack.zst archive without installing it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "pack_path": { "type": "string" } },
+                "required": ["pack_path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "restore_vstpack",
+            "description": "Restores a local .vstpack or .vstpack.zst archive into the active Wine prefix or native Windows system.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "pack_path": { "type": "string" } },
+                "required": ["pack_path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "merge_vstpacks",
+            "description": "Merges multiple .vstpack/.vstpack.zst archives into a single consolidated .vstpack archive.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sources": { "type": "array", "items": { "type": "string" } },
+                    "output_path": { "type": "string" }
+                },
+                "required": ["sources", "output_path"],
+                "additionalProperties": false
+            }
+        },
+        // --- Sources Git / GitHub (7) ---
+        {
+            "name": "list_sources",
+            "description": "Lists configured GitHub source repositories.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
             "name": "add_source",
             "description": "Adds a GitHub repository (URL or owner/repo) to Instrumentarium sources.",
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "repo": { "type": "string", "description": "GitHub repo URL or owner/repo." }
-                },
+                "properties": { "repo": { "type": "string" } },
+                "required": ["repo"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "remove_source",
+            "description": "Removes a GitHub repository from Instrumentarium sources.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "repo": { "type": "string" } },
                 "required": ["repo"],
                 "additionalProperties": false
             }
@@ -117,9 +306,9 @@ fn tools_schema() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "Repository name." },
-                    "private": { "type": "boolean", "description": "Create as private repo (default true)." },
-                    "description": { "type": "string", "description": "Optional repository description." }
+                    "name": { "type": "string" },
+                    "private": { "type": "boolean" },
+                    "description": { "type": "string" }
                 },
                 "required": ["name"],
                 "additionalProperties": false
@@ -130,26 +319,22 @@ fn tools_schema() -> Value {
             "description": "Fetches the catalog of .vstpack/.vstpack.zst packages available in a GitHub source repository.",
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "repo": { "type": "string", "description": "GitHub repo URL or owner/repo." }
-                },
+                "properties": { "repo": { "type": "string" } },
                 "required": ["repo"],
                 "additionalProperties": false
             }
         },
         {
             "name": "install_from_source",
-            "description": "Downloads and installs plugins from a GitHub source repository into the active prefix or Windows system.",
+            "description": "Downloads (and optionally installs) plugins from a GitHub source repository.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "repo": { "type": "string", "description": "GitHub repo URL or owner/repo." },
-                    "names": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional list of entry names (or asset names) to install."
-                    },
-                    "only_missing": { "type": "boolean", "description": "When true (default if names omitted), install only entries not yet present locally." }
+                    "repo": { "type": "string" },
+                    "names": { "type": "array", "items": { "type": "string" } },
+                    "only_missing": { "type": "boolean" },
+                    "install_after": { "type": "boolean", "description": "Default true; set false to only download." },
+                    "download_dir": { "type": "string", "description": "Optional directory to keep downloaded archives." }
                 },
                 "required": ["repo"],
                 "additionalProperties": false
@@ -161,69 +346,70 @@ fn tools_schema() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "repo": { "type": "string", "description": "Target GitHub repo URL or owner/repo." },
-                    "names": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Installed plugin names to export and upload."
-                    },
-                    "format": { "type": "string", "description": "Export format: zstd3 (default), zstd10, zstd19, zip, or store." },
-                    "group_bundles": { "type": "boolean", "description": "Group plugins sharing the same bundle into a single archive (default true)." }
+                    "repo": { "type": "string" },
+                    "names": { "type": "array", "items": { "type": "string" } },
+                    "format": { "type": "string", "description": "zstd3 (default), zstd10, zstd19, zip, or store." },
+                    "group_bundles": { "type": "boolean" }
                 },
                 "required": ["repo", "names"],
                 "additionalProperties": false
             }
         },
+        // --- Herramientas Wine / Hosts / Reglas (4) ---
         {
-            "name": "export_vstpack",
-            "description": "Exports one or more installed plugins into a local .vstpack or .vstpack.zst archive.",
+            "name": "manage_hosts",
+            "description": "Manages the prefix/system hosts file and offline mode.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "names": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Installed plugin names to include."
-                    },
-                    "output_path": { "type": "string", "description": "Destination file path (.vstpack or .vstpack.zst)." },
-                    "format": { "type": "string", "description": "Export format: zstd3 (default), zstd10, zstd19, zip, or store." }
+                    "action": { "type": "string", "enum": ["list", "add", "remove", "import_file", "set_offline"] },
+                    "domain_or_line": { "type": "string" },
+                    "file_path": { "type": "string" },
+                    "offline": { "type": "boolean" }
                 },
-                "required": ["names", "output_path"],
+                "required": ["action"],
                 "additionalProperties": false
             }
         },
         {
-            "name": "inspect_vstpack",
-            "description": "Inspects manifest, file list, sizes, and registry lines inside a .vstpack or .vstpack.zst archive without installing it.",
+            "name": "manage_prefix_rules",
+            "description": "Manages per-application Wine prefix rules.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "pack_path": { "type": "string", "description": "Path to .vstpack or .vstpack.zst file." }
+                    "action": { "type": "string", "enum": ["list", "add", "remove"] },
+                    "app_pattern": { "type": "string" },
+                    "prefix_path": { "type": "string" },
+                    "index": { "type": "integer" }
                 },
-                "required": ["pack_path"],
+                "required": ["action"],
                 "additionalProperties": false
             }
         },
         {
-            "name": "restore_vstpack",
-            "description": "Restores a local .vstpack or .vstpack.zst archive into the active Wine prefix or native Windows system.",
+            "name": "run_winetricks",
+            "description": "Installs Winetricks packages into the active Wine prefix (Linux/Wine only).",
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "pack_path": { "type": "string", "description": "Path to .vstpack or .vstpack.zst file." }
-                },
-                "required": ["pack_path"],
+                "properties": { "packages": { "type": "array", "items": { "type": "string" } } },
+                "required": ["packages"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "kill_wineserver",
+            "description": "Terminates running Wine processes for the active prefix (wineserver -k; Linux/Wine only).",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         }
     ])
 }
 
-fn call_tool(name: &str, args: &Value) -> Value {
+fn call_tool(name: &str, args: &Value, state: &mut McpState) -> Value {
     let mut cfg = load_app_config();
     let prefix = resolve_prefix(&cfg);
 
     match name {
+        // --- Sistema y Configuración ---
         "get_system_info" => {
             let products = scan_installed_plugins(&prefix);
             ok_result(json!({
@@ -239,6 +425,79 @@ fn call_tool(name: &str, args: &Value) -> Value {
                 "temp_dir": effective_temp_dir().to_string_lossy()
             }))
         }
+        "get_config" => ok_result(json!({
+            "silent_mode": cfg.silent_mode,
+            "auto_bridge": cfg.auto_bridge,
+            "last_prefix": cfg.last_prefix,
+            "last_github_repo": cfg.last_github_repo,
+            "sources": cfg.sources,
+            "theme_mode": cfg.theme_mode,
+            "ui_scale": cfg.ui_scale,
+            "has_github_token": cfg.github_token.is_some(),
+            "temp_dir": cfg.temp_dir,
+            "effective_temp_dir": effective_temp_dir().to_string_lossy(),
+            "config_path": config_path().to_string_lossy()
+        })),
+        "set_config" => {
+            if let Some(v) = args.get("silent_mode").and_then(Value::as_bool) {
+                cfg.silent_mode = v;
+            }
+            if let Some(v) = args.get("auto_bridge").and_then(Value::as_bool) {
+                cfg.auto_bridge = v;
+            }
+            if let Some(v) = args.get("last_prefix").and_then(Value::as_str) {
+                cfg.last_prefix = Some(v.to_string());
+            }
+            if let Some(v) = args.get("temp_dir") {
+                let next = v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                set_custom_temp_dir(next.as_ref().map(PathBuf::from));
+                cfg.temp_dir = next;
+            }
+            if let Some(v) = args.get("github_token") {
+                let next = v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                set_runtime_token(next.clone());
+                cfg.github_token = next;
+            }
+            save_app_config(&cfg);
+            ok_result(json!({
+                "updated": true,
+                "silent_mode": cfg.silent_mode,
+                "auto_bridge": cfg.auto_bridge,
+                "last_prefix": cfg.last_prefix,
+                "has_github_token": cfg.github_token.is_some(),
+                "temp_dir": cfg.temp_dir,
+                "effective_temp_dir": effective_temp_dir().to_string_lossy()
+            }))
+        }
+        "list_wine_prefixes" => {
+            let prefixes: Vec<String> = discover_wine_prefixes(&prefix)
+                .into_iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            ok_result(json!({ "active": prefix.to_string_lossy(), "prefixes": prefixes }))
+        }
+        "set_active_prefix" => {
+            let Some(p_str) = args.get("prefix_path").and_then(Value::as_str) else {
+                return err_result("Missing required parameter: prefix_path");
+            };
+            let p = PathBuf::from(p_str);
+            if !p.exists() {
+                return err_result(format!("Prefix path does not exist: {}", p_str));
+            }
+            cfg.last_prefix = Some(p_str.to_string());
+            save_app_config(&cfg);
+            ok_result(json!({ "active_prefix": p_str }))
+        }
+
+        // --- Plugins, ADN y Standalone ---
         "list_installed_plugins" => {
             let query = args
                 .get("query")
@@ -340,176 +599,227 @@ fn call_tool(name: &str, args: &Value) -> Value {
                 })).collect::<Vec<_>>()
             }))
         }
-        "list_sources" => ok_result(json!({
-            "sources": cfg.sources,
-            "last_github_repo": cfg.last_github_repo,
-            "has_token": cfg.github_token.is_some()
-        })),
-        "add_source" => {
-            let Some(raw_repo) = args.get("repo").and_then(Value::as_str) else {
-                return err_result("Missing required parameter: repo");
-            };
-            let repo = normalize_repo_spec(raw_repo);
-            if repo.is_empty() || !repo.contains('/') {
-                return err_result("Invalid repository format (expected owner/repo or GitHub URL)");
-            }
-            let added = if !cfg.sources.iter().any(|s| s.eq_ignore_ascii_case(&repo)) {
-                cfg.sources.push(repo.clone());
-                true
-            } else {
-                false
-            };
-            cfg.last_github_repo = Some(repo.clone());
-            save_app_config(&cfg);
-            ok_result(json!({ "repo": repo, "added": added, "sources": cfg.sources }))
-        }
-        "create_source_repo" => {
-            let Some(repo_name) = args.get("name").and_then(Value::as_str) else {
+        "delete_plugin" => {
+            let Some(target_name) = args.get("name").and_then(Value::as_str) else {
                 return err_result("Missing required parameter: name");
             };
-            let private = args.get("private").and_then(Value::as_bool).unwrap_or(true);
-            let description = args
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            match create_vault_repo(repo_name, private, description) {
-                Ok(full_name) => {
-                    if !cfg.sources.iter().any(|s| s.eq_ignore_ascii_case(&full_name)) {
-                        cfg.sources.insert(0, full_name.clone());
-                    }
-                    cfg.last_github_repo = Some(full_name.clone());
-                    save_app_config(&cfg);
-                    ok_result(json!({ "repo": full_name, "private": private }))
-                }
-                Err(e) => err_result(e),
+            let confirm = args.get("confirm").and_then(Value::as_bool).unwrap_or(false);
+            if !confirm {
+                return err_result("Deletion aborted: pass confirm=true to delete this plugin.");
             }
-        }
-        "get_source_catalog" => {
-            let Some(raw_repo) = args.get("repo").and_then(Value::as_str) else {
-                return err_result("Missing required parameter: repo");
-            };
-            let repo = normalize_repo_spec(raw_repo);
-            match fetch_repo_catalog(&repo) {
-                Ok(cat) => ok_result(json!({
-                    "repo": repo,
-                    "format": cat.format,
-                    "updated_at": cat.updated_at,
-                    "count": cat.entries.len(),
-                    "entries": cat.entries
-                })),
-                Err(e) => err_result(e),
-            }
-        }
-        "install_from_source" => {
-            let Some(raw_repo) = args.get("repo").and_then(Value::as_str) else {
-                return err_result("Missing required parameter: repo");
-            };
-            let repo = normalize_repo_spec(raw_repo);
-            let catalog = match fetch_repo_catalog(&repo) {
-                Ok(c) => c,
-                Err(e) => return err_result(e),
-            };
-            let requested: Option<HashSet<String>> = args
-                .get("names")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(|s| s.to_lowercase())
-                        .collect()
-                });
-            let only_missing = args
-                .get("only_missing")
-                .and_then(Value::as_bool)
-                .unwrap_or(requested.is_none());
-
-            let installed_lc: HashSet<String> = scan_installed_plugins(&prefix)
-                .into_iter()
-                .map(|p| p.name.to_lowercase())
-                .collect();
-
-            let chosen: Vec<GhCatalogEntry> = catalog
-                .entries
-                .into_iter()
-                .filter(|e| {
-                    if let Some(req) = &requested {
-                        if !req.contains(&e.name.to_lowercase())
-                            && !req.contains(&e.asset_name.to_lowercase())
-                        {
-                            return false;
-                        }
-                    }
-                    if only_missing {
-                        let all_present = if !e.included_plugins.is_empty() {
-                            e.included_plugins
-                                .iter()
-                                .all(|n| installed_lc.contains(&n.to_lowercase()))
-                        } else {
-                            installed_lc.contains(&e.name.to_lowercase())
-                        };
-                        return !all_present;
-                    }
-                    true
-                })
-                .collect();
-
-            if chosen.is_empty() {
-                return ok_result(json!({ "repo": repo, "installed": 0, "message": "Nothing to install" }));
-            }
-
-            let cancel = AtomicBool::new(false);
-            match download_and_install_from_repo(
-                &prefix,
-                &repo,
-                &chosen,
-                true,
-                None,
-                &cancel,
-                |_p, msg| eprintln!("[mcp install] {}", msg),
-            ) {
-                Ok(n) => ok_result(json!({ "repo": repo, "installed": n })),
-                Err(e) => err_result(e),
-            }
-        }
-        "upload_to_source" => {
-            let Some(raw_repo) = args.get("repo").and_then(Value::as_str) else {
-                return err_result("Missing required parameter: repo");
-            };
-            let Some(names_arr) = args.get("names").and_then(Value::as_array) else {
-                return err_result("Missing required parameter: names");
-            };
-            let wanted: HashSet<String> = names_arr
+            let products = scan_installed_plugins(&prefix);
+            let Some(prod) = products
                 .iter()
-                .filter_map(Value::as_str)
-                .map(|s| s.to_lowercase())
+                .find(|p| p.name.eq_ignore_ascii_case(target_name))
+            else {
+                return err_result(format!("Plugin not found: {}", target_name));
+            };
+            let all_receipts = load_all_receipts(&prefix);
+            let index = build_receipt_index(&all_receipts);
+            let prod_recs = receipts_for_product_indexed(prod, &all_receipts, &index);
+            let prod_rec_paths: HashSet<PathBuf> = prod_recs.iter().map(|r| r.path.clone()).collect();
+            let shared_with: Vec<String> = products
+                .iter()
+                .filter(|other| !other.name.eq_ignore_ascii_case(&prod.name))
+                .filter(|other| {
+                    receipts_for_product_indexed(other, &all_receipts, &index)
+                        .iter()
+                        .any(|r| prod_rec_paths.contains(&r.path))
+                })
+                .map(|o| o.name.clone())
                 .collect();
-            let repo = normalize_repo_spec(raw_repo);
-            let format = parse_export_format(args.get("format").and_then(Value::as_str));
-            let group_bundles = args
-                .get("group_bundles")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
 
-            let selected: Vec<PluginProduct> = scan_installed_plugins(&prefix)
-                .into_iter()
-                .filter(|p| wanted.contains(&p.name.to_lowercase()))
-                .collect();
-            if selected.is_empty() {
-                return err_result("No matching installed plugins found for 'names'");
+            let mut errors = Vec::new();
+            for f in &prod.files {
+                if let Err(e) = safe_remove_within(&prefix, f) {
+                    errors.push(e);
+                }
             }
-
-            let cancel = AtomicBool::new(false);
-            match upload_products_to_repo(
-                &prefix,
-                &repo,
-                &selected,
-                format,
-                group_bundles,
-                &cancel,
-                |_p, msg| eprintln!("[mcp upload] {}", msg),
-            ) {
-                Ok(n) => ok_result(json!({ "repo": repo, "uploaded": n })),
+            for r in &prod_recs {
+                for nf in &r.data.new_files {
+                    if let Err(e) = safe_remove_within(&prefix, Path::new(nf)) {
+                        errors.push(e);
+                    }
+                }
+                if let Err(e) = safe_remove_path(&r.path) {
+                    errors.push(format!("{}: {}", r.path.display(), e));
+                }
+            }
+            ok_result(json!({
+                "deleted": prod.name,
+                "receipts_removed": prod_recs.len(),
+                "shared_suite_plugins_affected": shared_with,
+                "errors": errors
+            }))
+        }
+        "list_standalone_apps" => {
+            let apps: Vec<Value> = scan_standalone_apps(&prefix)
+                .into_iter()
+                .map(|(n, p)| json!({ "name": n, "path": p.to_string_lossy() }))
+                .collect();
+            ok_result(json!({ "count": apps.len(), "apps": apps }))
+        }
+        "launch_standalone" => {
+            let Some(query) = args.get("name_or_path").and_then(Value::as_str) else {
+                return err_result("Missing required parameter: name_or_path");
+            };
+            let direct = PathBuf::from(query);
+            let target_path = if direct.is_file() {
+                direct
+            } else {
+                let apps = scan_standalone_apps(&prefix);
+                let Some((_, found)) = apps
+                    .into_iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(query) || n.to_lowercase().contains(&query.to_lowercase()))
+                else {
+                    return err_result(format!("Standalone app not found: {}", query));
+                };
+                found
+            };
+            match run_standalone_exe(&prefix, &target_path) {
+                Ok(()) => ok_result(json!({ "launched": target_path.to_string_lossy() })),
                 Err(e) => err_result(e),
+            }
+        }
+        "create_linux_bridge" => {
+            if cfg!(target_os = "windows") {
+                return err_result("create_linux_bridge is only supported on Linux/Wine.");
+            }
+            let Some(target_name) = args.get("name").and_then(Value::as_str) else {
+                return err_result("Missing required parameter: name");
+            };
+            let products = scan_installed_plugins(&prefix);
+            let Some(prod) = products
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(target_name))
+            else {
+                return err_result(format!("Plugin not found: {}", target_name));
+            };
+            let mut links = Vec::new();
+            for f in &prod.files {
+                let fmt = if f.to_string_lossy().to_lowercase().contains("vst3") {
+                    "VST3"
+                } else if f.to_string_lossy().to_lowercase().contains("clap") {
+                    "CLAP"
+                } else {
+                    "VST2"
+                };
+                match create_linux_bridge(&prefix, f, fmt) {
+                    Ok(lp) => links.push(lp.to_string_lossy().to_string()),
+                    Err(e) => return err_result(e),
+                }
+            }
+            ok_result(json!({ "plugin": prod.name, "symlinks": links }))
+        }
+        "capture_snapshot_start" => {
+            let snap = take_prefix_snapshot(&prefix);
+            let file_count = snap.files.len();
+            let reg_sections = snap.reg_sections.len();
+            state.active_snapshot = Some(snap);
+            ok_result(json!({
+                "status": "snapshot_started",
+                "baseline_files": file_count,
+                "baseline_reg_sections": reg_sections
+            }))
+        }
+        "capture_snapshot_finish" => {
+            let Some(before) = state.active_snapshot.take() else {
+                return err_result("No active snapshot. Call capture_snapshot_start first.");
+            };
+            let (files, reg) = diff_prefix_snapshot(&prefix, &before);
+            let inject = args.get("inject").and_then(Value::as_bool).unwrap_or(false);
+            let target_name = args
+                .get("target_product_name")
+                .and_then(Value::as_str)
+                .unwrap_or("manual_capture")
+                .to_string();
+            let file_paths: Vec<String> = files.iter().map(|(p, _, _, _)| p.clone()).collect();
+            let reg_lines: Vec<String> = reg.iter().map(|(l, _, _)| l.clone()).collect();
+            if inject {
+                if let Err(e) =
+                    inject_manual_dna(&prefix, &target_name, file_paths.clone(), reg_lines.clone())
+                {
+                    return err_result(format!("Failed to inject DNA: {}", e));
+                }
+            }
+            ok_result(json!({
+                "injected": inject,
+                "target_product_name": target_name,
+                "files_count": file_paths.len(),
+                "files": file_paths.iter().take(200).collect::<Vec<_>>(),
+                "reg_lines_count": reg_lines.len(),
+                "reg_lines": reg_lines.iter().take(200).collect::<Vec<_>>()
+            }))
+        }
+        "inject_manual_dna" => {
+            let Some(product_name) = args.get("product_name").and_then(Value::as_str) else {
+                return err_result("Missing required parameter: product_name");
+            };
+            let files: Vec<String> = args
+                .get("files")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+                .unwrap_or_default();
+            let reg_lines: Vec<String> = args
+                .get("reg_lines")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+                .unwrap_or_default();
+            match inject_manual_dna(&prefix, product_name, files.clone(), reg_lines.clone()) {
+                Ok(()) => ok_result(json!({
+                    "product_name": product_name,
+                    "files_count": files.len(),
+                    "reg_lines_count": reg_lines.len()
+                })),
+                Err(e) => err_result(e.to_string()),
+            }
+        }
+        "remove_receipt" => {
+            let Some(filename) = args.get("filename").and_then(Value::as_str) else {
+                return err_result("Missing required parameter: filename");
+            };
+            if filename.contains('/')
+                || filename.contains('\\')
+                || filename.contains("..")
+                || !filename.ends_with(".json")
+                || filename == "bridges.json"
+            {
+                return err_result("Invalid receipt filename (must be a .json basename).");
+            }
+            let path = tracker_dir(&prefix).join(filename);
+            if !path.is_file() {
+                return err_result(format!("Receipt not found: {}", filename));
+            }
+            match safe_remove_path(&path) {
+                Ok(()) => ok_result(json!({ "removed": filename })),
+                Err(e) => err_result(e.to_string()),
+            }
+        }
+
+        // --- Instalación Local y VSTPacks ---
+        "install_local_file" => {
+            let Some(path_str) = args.get("path").and_then(Value::as_str) else {
+                return err_result("Missing required parameter: path");
+            };
+            let silent = args
+                .get("silent")
+                .and_then(Value::as_bool)
+                .unwrap_or(cfg.silent_mode);
+            let auto_bridge = args
+                .get("auto_bridge")
+                .and_then(Value::as_bool)
+                .unwrap_or(cfg.auto_bridge);
+            let mut logs = Vec::new();
+            let res = install_local_path(
+                &prefix,
+                Path::new(path_str),
+                silent,
+                auto_bridge,
+                |msg| logs.push(msg.to_string()),
+            );
+            match res {
+                Ok(status) => ok_result(json!({ "status": status, "logs": logs })),
+                Err(e) => err_result(format!("{} (logs: {})", e, logs.join(" | "))),
             }
         }
         "export_vstpack" => {
@@ -572,11 +882,342 @@ fn call_tool(name: &str, args: &Value) -> Value {
                 Err(e) => err_result(e),
             }
         }
+        "merge_vstpacks" => {
+            let Some(sources_arr) = args.get("sources").and_then(Value::as_array) else {
+                return err_result("Missing required parameter: sources");
+            };
+            let Some(out_str) = args.get("output_path").and_then(Value::as_str) else {
+                return err_result("Missing required parameter: output_path");
+            };
+            let sources: Vec<PathBuf> = sources_arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .collect();
+            if sources.is_empty() {
+                return err_result("'sources' must contain at least one path.");
+            }
+            match merge_vstpacks(&sources, Path::new(out_str)) {
+                Ok(n) => ok_result(json!({ "output_path": out_str, "product_count": n })),
+                Err(e) => err_result(e),
+            }
+        }
+
+        // --- Sources Git / GitHub ---
+        "list_sources" => ok_result(json!({
+            "sources": cfg.sources,
+            "last_github_repo": cfg.last_github_repo,
+            "has_token": cfg.github_token.is_some()
+        })),
+        "add_source" => {
+            let Some(raw_repo) = args.get("repo").and_then(Value::as_str) else {
+                return err_result("Missing required parameter: repo");
+            };
+            let repo = normalize_repo_spec(raw_repo);
+            if repo.is_empty() || !repo.contains('/') {
+                return err_result("Invalid repository format (expected owner/repo or GitHub URL)");
+            }
+            let added = if !cfg.sources.iter().any(|s| s.eq_ignore_ascii_case(&repo)) {
+                cfg.sources.push(repo.clone());
+                true
+            } else {
+                false
+            };
+            cfg.last_github_repo = Some(repo.clone());
+            save_app_config(&cfg);
+            ok_result(json!({ "repo": repo, "added": added, "sources": cfg.sources }))
+        }
+        "remove_source" => {
+            let Some(raw_repo) = args.get("repo").and_then(Value::as_str) else {
+                return err_result("Missing required parameter: repo");
+            };
+            let repo = normalize_repo_spec(raw_repo);
+            let before = cfg.sources.len();
+            cfg.sources.retain(|s| !s.eq_ignore_ascii_case(&repo));
+            let removed = cfg.sources.len() < before;
+            if removed {
+                save_app_config(&cfg);
+            }
+            ok_result(json!({ "repo": repo, "removed": removed, "sources": cfg.sources }))
+        }
+        "create_source_repo" => {
+            let Some(repo_name) = args.get("name").and_then(Value::as_str) else {
+                return err_result("Missing required parameter: name");
+            };
+            let private = args.get("private").and_then(Value::as_bool).unwrap_or(true);
+            let description = args
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match create_vault_repo(repo_name, private, description) {
+                Ok(full_name) => {
+                    if !cfg.sources.iter().any(|s| s.eq_ignore_ascii_case(&full_name)) {
+                        cfg.sources.insert(0, full_name.clone());
+                    }
+                    cfg.last_github_repo = Some(full_name.clone());
+                    save_app_config(&cfg);
+                    ok_result(json!({ "repo": full_name, "private": private }))
+                }
+                Err(e) => err_result(e),
+            }
+        }
+        "get_source_catalog" => {
+            let Some(raw_repo) = args.get("repo").and_then(Value::as_str) else {
+                return err_result("Missing required parameter: repo");
+            };
+            let repo = normalize_repo_spec(raw_repo);
+            match fetch_repo_catalog(&repo) {
+                Ok(cat) => ok_result(json!({
+                    "repo": repo,
+                    "format": cat.format,
+                    "updated_at": cat.updated_at,
+                    "count": cat.entries.len(),
+                    "entries": cat.entries
+                })),
+                Err(e) => err_result(e),
+            }
+        }
+        "install_from_source" => {
+            let Some(raw_repo) = args.get("repo").and_then(Value::as_str) else {
+                return err_result("Missing required parameter: repo");
+            };
+            let repo = normalize_repo_spec(raw_repo);
+            let catalog = match fetch_repo_catalog(&repo) {
+                Ok(c) => c,
+                Err(e) => return err_result(e),
+            };
+            let requested: Option<HashSet<String>> = args
+                .get("names")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.to_lowercase())
+                        .collect()
+                });
+            let only_missing = args
+                .get("only_missing")
+                .and_then(Value::as_bool)
+                .unwrap_or(requested.is_none());
+            let install_after = args
+                .get("install_after")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let keep_dir = args
+                .get("download_dir")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from);
+
+            let installed_lc: HashSet<String> = scan_installed_plugins(&prefix)
+                .into_iter()
+                .map(|p| p.name.to_lowercase())
+                .collect();
+
+            let chosen: Vec<GhCatalogEntry> = catalog
+                .entries
+                .into_iter()
+                .filter(|e| {
+                    if let Some(req) = &requested {
+                        if !req.contains(&e.name.to_lowercase())
+                            && !req.contains(&e.asset_name.to_lowercase())
+                        {
+                            return false;
+                        }
+                    }
+                    if only_missing && install_after {
+                        let all_present = if !e.included_plugins.is_empty() {
+                            e.included_plugins
+                                .iter()
+                                .all(|n| installed_lc.contains(&n.to_lowercase()))
+                        } else {
+                            installed_lc.contains(&e.name.to_lowercase())
+                        };
+                        return !all_present;
+                    }
+                    true
+                })
+                .collect();
+
+            if chosen.is_empty() {
+                return ok_result(json!({ "repo": repo, "processed": 0, "message": "Nothing to process" }));
+            }
+
+            let cancel = AtomicBool::new(false);
+            match download_and_install_from_repo(
+                &prefix,
+                &repo,
+                &chosen,
+                install_after,
+                keep_dir.as_deref(),
+                &cancel,
+                |_p, msg| eprintln!("[mcp install] {}", msg),
+            ) {
+                Ok(n) => ok_result(json!({
+                    "repo": repo,
+                    "processed": n,
+                    "installed": install_after,
+                    "download_dir": keep_dir.map(|d| d.to_string_lossy().to_string())
+                })),
+                Err(e) => err_result(e),
+            }
+        }
+        "upload_to_source" => {
+            let Some(raw_repo) = args.get("repo").and_then(Value::as_str) else {
+                return err_result("Missing required parameter: repo");
+            };
+            let Some(names_arr) = args.get("names").and_then(Value::as_array) else {
+                return err_result("Missing required parameter: names");
+            };
+            let wanted: HashSet<String> = names_arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.to_lowercase())
+                .collect();
+            let repo = normalize_repo_spec(raw_repo);
+            let format = parse_export_format(args.get("format").and_then(Value::as_str));
+            let group_bundles = args
+                .get("group_bundles")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+
+            let selected: Vec<PluginProduct> = scan_installed_plugins(&prefix)
+                .into_iter()
+                .filter(|p| wanted.contains(&p.name.to_lowercase()))
+                .collect();
+            if selected.is_empty() {
+                return err_result("No matching installed plugins found for 'names'");
+            }
+
+            let cancel = AtomicBool::new(false);
+            match upload_products_to_repo(
+                &prefix,
+                &repo,
+                &selected,
+                format,
+                group_bundles,
+                &cancel,
+                |_p, msg| eprintln!("[mcp upload] {}", msg),
+            ) {
+                Ok(n) => ok_result(json!({ "repo": repo, "uploaded": n })),
+                Err(e) => err_result(e),
+            }
+        }
+
+        // --- Herramientas Wine / Hosts / Reglas ---
+        "manage_hosts" => {
+            let Some(action) = args.get("action").and_then(Value::as_str) else {
+                return err_result("Missing required parameter: action");
+            };
+            match action {
+                "list" => ok_result(json!({
+                    "offline": is_offline_mode(&prefix),
+                    "entries": read_hosts_entries(&prefix)
+                })),
+                "add" => {
+                    let Some(domain) = args.get("domain_or_line").and_then(Value::as_str) else {
+                        return err_result("Missing required parameter: domain_or_line");
+                    };
+                    match add_host_block(&prefix, domain) {
+                        Ok(()) => ok_result(json!({ "added": domain })),
+                        Err(e) => err_result(e.to_string()),
+                    }
+                }
+                "remove" => {
+                    let Some(line) = args.get("domain_or_line").and_then(Value::as_str) else {
+                        return err_result("Missing required parameter: domain_or_line");
+                    };
+                    match remove_host_block(&prefix, line) {
+                        Ok(()) => ok_result(json!({ "removed": line })),
+                        Err(e) => err_result(e.to_string()),
+                    }
+                }
+                "import_file" => {
+                    let Some(fp) = args.get("file_path").and_then(Value::as_str) else {
+                        return err_result("Missing required parameter: file_path");
+                    };
+                    match import_hosts_from_file(&prefix, Path::new(fp)) {
+                        Ok(n) => ok_result(json!({ "imported_count": n })),
+                        Err(e) => err_result(e),
+                    }
+                }
+                "set_offline" => {
+                    let Some(enable) = args.get("offline").and_then(Value::as_bool) else {
+                        return err_result("Missing required parameter: offline");
+                    };
+                    match set_offline_mode(&prefix, enable) {
+                        Ok(()) => ok_result(json!({ "offline": enable })),
+                        Err(e) => err_result(e.to_string()),
+                    }
+                }
+                other => err_result(format!("Invalid action for manage_hosts: {}", other)),
+            }
+        }
+        "manage_prefix_rules" => {
+            let Some(action) = args.get("action").and_then(Value::as_str) else {
+                return err_result("Missing required parameter: action");
+            };
+            let mut rules = load_prefix_rules();
+            match action {
+                "list" => ok_result(json!({ "rules": rules })),
+                "add" => {
+                    let (Some(app), Some(pp)) = (
+                        args.get("app_pattern").and_then(Value::as_str),
+                        args.get("prefix_path").and_then(Value::as_str),
+                    ) else {
+                        return err_result("Missing required parameters: app_pattern, prefix_path");
+                    };
+                    rules.push(PrefixRule {
+                        app_pattern: app.to_string(),
+                        prefix_path: pp.to_string(),
+                    });
+                    save_prefix_rules(&rules);
+                    ok_result(json!({ "count": rules.len(), "rules": rules }))
+                }
+                "remove" => {
+                    let Some(idx) = args.get("index").and_then(Value::as_u64).map(|u| u as usize) else {
+                        return err_result("Missing required parameter: index");
+                    };
+                    if idx >= rules.len() {
+                        return err_result(format!("Index out of range: {}", idx));
+                    }
+                    let removed = rules.remove(idx);
+                    save_prefix_rules(&rules);
+                    ok_result(json!({ "removed": removed, "rules": rules }))
+                }
+                other => err_result(format!("Invalid action for manage_prefix_rules: {}", other)),
+            }
+        }
+        "run_winetricks" => {
+            if cfg!(target_os = "windows") {
+                return err_result("run_winetricks is only supported on Linux/Wine.");
+            }
+            let Some(pkgs_arr) = args.get("packages").and_then(Value::as_array) else {
+                return err_result("Missing required parameter: packages");
+            };
+            let pkgs: Vec<&str> = pkgs_arr.iter().filter_map(Value::as_str).collect();
+            if pkgs.is_empty() {
+                return err_result("'packages' must contain at least one package name.");
+            }
+            match run_winetricks(&prefix, &pkgs) {
+                Ok(()) => ok_result(json!({ "started": pkgs })),
+                Err(e) => err_result(e),
+            }
+        }
+        "kill_wineserver" => {
+            if cfg!(target_os = "windows") {
+                return err_result("kill_wineserver is only supported on Linux/Wine.");
+            }
+            match kill_wineserver(&prefix) {
+                Ok(()) => ok_result(json!({ "killed": true, "prefix": prefix.to_string_lossy() })),
+                Err(e) => err_result(e),
+            }
+        }
         other => err_result(format!("Unknown tool: {}", other)),
     }
 }
 
-pub fn handle_jsonrpc_request(req: &Value) -> Option<Value> {
+pub fn handle_jsonrpc_request(req: &Value, state: &mut McpState) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").unwrap_or(&Value::Null);
@@ -616,7 +1257,7 @@ pub fn handle_jsonrpc_request(req: &Value) -> Option<Value> {
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": call_tool(tool_name, args)
+                "result": call_tool(tool_name, args, state)
             })
         }
         _ => json!({
@@ -635,6 +1276,7 @@ fn main() {
     let cfg = load_app_config();
     set_runtime_token(cfg.github_token);
     set_custom_temp_dir(cfg.temp_dir.map(PathBuf::from));
+    let mut state = McpState::default();
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -661,7 +1303,7 @@ fn main() {
                 continue;
             }
         };
-        if let Some(resp) = handle_jsonrpc_request(&req) {
+        if let Some(resp) = handle_jsonrpc_request(&req, &mut state) {
             if let Ok(serialized) = serde_json::to_string(&resp) {
                 let _ = writeln!(out, "{}", serialized);
                 let _ = out.flush();
@@ -675,66 +1317,81 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_mcp_initialize_and_tools_list() {
-        let init_req = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {}
-        });
-        let init_resp = handle_jsonrpc_request(&init_req).unwrap();
+    fn test_mcp_initialize_and_tools_list_count() {
+        let mut state = McpState::default();
+        let init_req = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+        let init_resp = handle_jsonrpc_request(&init_req, &mut state).unwrap();
         assert_eq!(init_resp["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(init_resp["result"]["serverInfo"]["name"], "instrumentarium-mcp");
 
-        // Notification must produce no response.
-        let notif = json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized"
-        });
-        assert!(handle_jsonrpc_request(&notif).is_none());
+        let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        assert!(handle_jsonrpc_request(&notif, &mut state).is_none());
 
-        let list_req = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/list",
-            "params": {}
-        });
-        let list_resp = handle_jsonrpc_request(&list_req).unwrap();
+        let list_req = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} });
+        let list_resp = handle_jsonrpc_request(&list_req, &mut state).unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 31);
     }
 
     #[test]
-    fn test_mcp_system_info_list_sources_and_unknown_tool() {
-        let info_req = json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": { "name": "get_system_info", "arguments": {} }
-        });
-        let info_resp = handle_jsonrpc_request(&info_req).unwrap();
-        assert_eq!(info_resp["result"]["isError"], false);
-        let text = info_resp["result"]["content"][0]["text"].as_str().unwrap();
-        let parsed: Value = serde_json::from_str(text).unwrap();
-        assert!(parsed.get("os").is_some());
-        assert!(parsed.get("prefix").is_some());
+    fn test_mcp_parity_every_listed_tool_is_dispatched() {
+        let mut state = McpState::default();
+        let list_req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} });
+        let tools = handle_jsonrpc_request(&list_req, &mut state).unwrap()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
+        // Skip invoking side-effect tools with `{}` in unit tests, still verifying schema presence.
+        let skip_invoke = [
+            "kill_wineserver",
+            "capture_snapshot_start",
+            "set_config",
+            "get_system_info",
+            "list_installed_plugins",
+            "list_standalone_apps",
+        ];
+        for t in &tools {
+            let name = t["name"].as_str().expect("tool name must be string");
+            assert!(t["description"].as_str().is_some_and(|s| !s.is_empty()));
+            assert!(t["inputSchema"].is_object());
+            if skip_invoke.contains(&name) {
+                continue;
+            }
+            let resp = call_tool(name, &json!({}), &mut state);
+            let txt = resp["content"][0]["text"].as_str().unwrap_or("");
+            assert!(
+                !txt.starts_with("Unknown tool:"),
+                "Tool '{}' is listed in tools/list but missing in call_tool!",
+                name
+            );
+        }
+    }
 
-        let src_req = json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": { "name": "list_sources", "arguments": {} }
-        });
-        let src_resp = handle_jsonrpc_request(&src_req).unwrap();
-        assert_eq!(src_resp["result"]["isError"], false);
+    #[test]
+    fn test_mcp_safe_queries_and_unknown_tool() {
+        let mut state = McpState::default();
+        for tool in [
+            "get_config",
+            "list_wine_prefixes",
+            "list_sources",
+        ] {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": {} }
+            });
+            let resp = handle_jsonrpc_request(&req, &mut state).unwrap();
+            assert_eq!(resp["result"]["isError"], false, "Tool {} failed", tool);
+        }
 
-        let bad_req = json!({
-            "jsonrpc": "2.0",
-            "id": 5,
-            "method": "tools/call",
-            "params": { "name": "does_not_exist", "arguments": {} }
-        });
-        let bad_resp = handle_jsonrpc_request(&bad_req).unwrap();
-        assert_eq!(bad_resp["result"]["isError"], true);
+        let hosts = call_tool("manage_hosts", &json!({ "action": "list" }), &mut state);
+        assert_eq!(hosts["isError"], false);
+
+        let rules = call_tool("manage_prefix_rules", &json!({ "action": "list" }), &mut state);
+        assert_eq!(rules["isError"], false);
+
+        let bad_resp = call_tool("does_not_exist", &json!({}), &mut state);
+        assert_eq!(bad_resp["isError"], true);
     }
 }

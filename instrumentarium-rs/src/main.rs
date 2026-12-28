@@ -3,7 +3,6 @@ mod theme;
 use instrumentarium_rs::{github, models, pack, scanner, tools};
 
 use eframe::egui;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,23 +17,22 @@ use dialogs::{
 };
 use models::{
     AppConfig, CaptureTab, DetailsTab, ExportFormat, ExportOptionsModal, ManualCaptureModal,
-    PluginProduct, PrefixRule, ProductDetailsModal, QueueItem, Receipt, Tab, WorkerEvent,
+    PluginProduct, PrefixRule, ProductDetailsModal, QueueItem, Tab, WorkerEvent,
 };
 use pack::{
     export_vstpack_with_options, inspect_vstpack_full, merge_vstpacks, restore_vstpack, unix_now,
 };
 use scanner::{
-    clean_stem, detect_wine_prefix, detect_wine_runtime, dir_size, discover_wine_prefixes,
-    format_size, load_all_receipts, load_app_config, read_pe_metadata, receipts_for_product,
-    save_app_config, scan_installed_plugins, scan_standalone_apps,
+    detect_wine_prefix, detect_wine_runtime, dir_size, discover_wine_prefixes, format_size,
+    load_all_receipts, load_app_config, read_pe_metadata, receipts_for_product, save_app_config,
+    scan_installed_plugins, scan_standalone_apps,
 };
 use tools::{
-    add_host_block, atomic_write_json, create_linux_bridge, detect_installer_type,
-    diff_prefix_snapshot, extract_archive, get_drive_c_path, import_hosts_from_file,
-    inject_manual_dna, is_offline_mode, kill_wineserver, load_prefix_rules, open_folder_in_fm,
-    read_hosts_entries, remove_host_block, run_standalone_exe, run_wine_tool, run_winetricks,
-    safe_remove_path, save_prefix_rules, set_offline_mode, sync_wineserver, take_prefix_snapshot,
-    PrefixSnapshot,
+    add_host_block, atomic_write_json, create_linux_bridge, diff_prefix_snapshot, extract_archive,
+    get_drive_c_path, import_hosts_from_file, inject_manual_dna, install_local_path,
+    is_offline_mode, kill_wineserver, load_prefix_rules, open_folder_in_fm, read_hosts_entries,
+    remove_host_block, run_standalone_exe, run_wine_tool, run_winetricks, safe_remove_path,
+    save_prefix_rules, set_offline_mode, take_prefix_snapshot, PrefixSnapshot,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1104,177 +1102,7 @@ fn install_queue_item<F: Fn(&str)>(
     auto_bridge: bool,
     log: F,
 ) -> Result<String, String> {
-    let drive_c = get_drive_c_path(wine_prefix);
-    let ext = item
-        .path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-
-    if ext == "vstpack" || item.path.to_string_lossy().to_lowercase().ends_with(".vstpack.zst") {
-        log("Restaurando paquete de migración .vstpack...");
-        restore_vstpack(&item.path, wine_prefix)?;
-        return Ok(String::from("✓ Stack Restaurado"));
-    }
-
-    if ext == "exe" || ext == "msi" {
-        log("Tomando snapshot del prefijo antes de instalar...");
-        let before = take_prefix_snapshot(wine_prefix);
-        let cwd = item.path.parent();
-        let is_windows = cfg!(target_os = "windows");
-
-        let make_cmd = |silent_args: &[&str]| -> Command {
-            let mut cmd = if is_windows {
-                if ext == "msi" {
-                    let mut c = Command::new("msiexec");
-                    c.arg("/i").arg(&item.path);
-                    c
-                } else {
-                    Command::new(&item.path)
-                }
-            } else {
-                let mut c = Command::new(crate::tools::wine_bin());
-                c.env("WINEPREFIX", wine_prefix).env("WINEDEBUG", "-all");
-                if ext == "msi" {
-                    c.arg("msiexec").arg("/i").arg(&item.path);
-                } else {
-                    c.arg(&item.path);
-                }
-                c
-            };
-            for a in silent_args {
-                cmd.arg(a);
-            }
-            if let Some(dir) = cwd {
-                cmd.current_dir(dir);
-            }
-            cmd
-        };
-
-        let status = if silent {
-            let flags: &[&str] = if ext == "msi" {
-                log("Instalador MSI detectado. Flags: /qn");
-                &["/qn"]
-            } else {
-                let kind = detect_installer_type(&item.path);
-                let args = kind.silent_args();
-                log(&format!(
-                    "Firma detectada: {}. Flags: {}",
-                    kind.label(),
-                    args.join(" ")
-                ));
-                args
-            };
-            let s = make_cmd(flags).status().map_err(|e| e.to_string())?;
-            if !s.success() {
-                log(&format!(
-                    "Instalación silenciosa falló ({}). Reintentando en modo interactivo...",
-                    s
-                ));
-                make_cmd(&[]).status().map_err(|e| e.to_string())?
-            } else {
-                s
-            }
-        } else {
-            log(&format!("Lanzando instalador interactivo: {}", item.name));
-            make_cmd(&[]).status().map_err(|e| e.to_string())?
-        };
-
-        sync_wineserver(wine_prefix);
-        let (new_files, reg) = diff_prefix_snapshot(wine_prefix, &before);
-        let file_paths: Vec<String> = new_files.into_iter().map(|(p, _, _, _)| p).collect();
-        let reg_lines: Vec<String> = reg.into_iter().map(|(r, _, _)| r).collect();
-        if !file_paths.is_empty() || !reg_lines.is_empty() {
-            let stem = clean_stem(
-                item.path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("installer"),
-            );
-            let receipt_path = crate::tools::tracker_dir(wine_prefix)
-                .join(format!("{}_{}_{}.json", stem, ext, unix_now()));
-            let receipt = Receipt {
-                installer: item.name.clone(),
-                installed_at: serde_json::json!(unix_now()),
-                new_files: file_paths.clone(),
-                reg_lines_count: reg_lines.len(),
-                reg_diff: reg_lines.clone(),
-                source_repo: None,
-            };
-            let _ = atomic_write_json(&receipt_path, &receipt);
-            log(&format!(
-                "Recibo guardado: {} archivos, {} claves de registro",
-                file_paths.len(),
-                reg_lines.len()
-            ));
-        }
-        if status.success() {
-            return Ok(String::from("✓ Completado"));
-        }
-        return Err(format!("Código: {}", status));
-    }
-
-    let dest_dir = match ext.as_str() {
-        "vst3" => drive_c.join("Program Files/Common Files/VST3"),
-        "clap" => drive_c.join("Program Files/Common Files/CLAP"),
-        "dll" => drive_c.join("Program Files/VSTPlugins"),
-        _ => return Err(format!("Formato no soportado: .{}", ext)),
-    };
-    fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
-    let dest = dest_dir.join(item.path.file_name().unwrap_or_default());
-    if dest.exists() {
-        safe_remove_path(&dest).map_err(|e| e.to_string())?;
-    }
-    if item.path.is_dir() {
-        for entry in WalkDir::new(&item.path).into_iter().filter_map(|e| e.ok()) {
-            let p = entry.path();
-            let rel = p.strip_prefix(&item.path).map_err(|e| e.to_string())?;
-            let target = dest.join(rel);
-            if p.is_dir() {
-                fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-            } else {
-                fs::copy(p, &target).map_err(|e| e.to_string())?;
-            }
-        }
-    } else {
-        fs::copy(&item.path, &dest).map_err(|e| e.to_string())?;
-    }
-
-    let stem = clean_stem(item.path.file_stem().and_then(|s| s.to_str()).unwrap_or("plugin"));
-    let receipt_tag = if ext == "dll" { "vst2" } else { ext.as_str() };
-    let receipt_path = crate::tools::tracker_dir(wine_prefix)
-        .join(format!("{}_{}_{}.json", stem, receipt_tag, unix_now()));
-    let mut tracked_files = Vec::new();
-    if dest.is_dir() {
-        for entry in WalkDir::new(&dest).into_iter().filter_map(|e| e.ok()) {
-            let p = entry.path();
-            if p.is_file() {
-                tracked_files.push(p.to_string_lossy().to_string());
-            }
-        }
-        if tracked_files.is_empty() {
-            tracked_files.push(dest.to_string_lossy().to_string());
-        }
-    } else {
-        tracked_files.push(dest.to_string_lossy().to_string());
-    }
-    let receipt = Receipt {
-        installer: item.name.clone(),
-        installed_at: serde_json::json!(unix_now()),
-        new_files: tracked_files,
-        reg_lines_count: 0,
-        reg_diff: Vec::new(),
-        source_repo: None,
-    };
-    atomic_write_json(&receipt_path, &receipt).map_err(|e| e.to_string())?;
-    #[cfg(not(target_os = "windows"))]
-    if auto_bridge {
-        let _ = create_linux_bridge(wine_prefix, &dest, &ext);
-    }
-    #[cfg(target_os = "windows")]
-    let _ = auto_bridge;
-    Ok(format!("✓ {} Instalado", ext.to_uppercase()))
+    install_local_path(wine_prefix, &item.path, silent, auto_bridge, log)
 }
 
 impl eframe::App for InstrumentariumApp {

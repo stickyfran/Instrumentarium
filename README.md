@@ -58,22 +58,15 @@ También existe el script de Inno Setup [`instrumentarium-rs/windows/installer.i
 
 ## Servidor MCP (`instrumentarium-mcp`)
 
-El servidor MCP expone **12 herramientas** vía `stdio` (JSON-RPC 2.0, protocolo `2024-11-05`):
+El servidor MCP expone **31 herramientas** vía `stdio` (JSON-RPC 2.0, protocolo `2024-11-05`) cubriendo el 100% de las capacidades de Instrumentarium:
 
-| Herramienta | Descripción |
+| Categoría | Herramientas |
 | :--- | :--- |
-| `get_system_info` | SO, prefijo/drive activo, admin, runtime Wine, cantidad de plugins/sources y carpeta temporal |
-| `list_installed_plugins` | Lista plugins instalados (filtros opcionales: `query`, `format`, `source`) |
-| `get_plugin_details` | Archivos, formatos, bundle, recibos ADN y entradas de registro de un plugin |
-| `list_sources` | Lista las Sources de GitHub configuradas |
-| `add_source` | Agrega una Source (`owner/repo` o URL de GitHub) |
-| `create_source_repo` | Crea un repo vault en GitHub vía `gh` y lo agrega a Sources |
-| `get_source_catalog` | Obtiene el catálogo disponible en una Source |
-| `install_from_source` | Descarga e instala paquetes desde una Source (`names?`, `only_missing?`) |
-| `upload_to_source` | Exporta y sube plugins a una Source (con división automática > 1.85 GB) |
-| `export_vstpack` | Exporta plugins a un `.vstpack` / `.vstpack.zst` local |
-| `inspect_vstpack` | Inspecciona manifiesto, archivos y registro de un `.vstpack` sin instalar |
-| `restore_vstpack` | Restaura un `.vstpack` / `.vstpack.zst` local en el prefijo o Windows |
+| **Sistema y Configuración (5)** | `get_system_info`, `get_config`, `set_config`, `list_wine_prefixes`, `set_active_prefix` |
+| **Plugins, ADN y Standalone (10)** | `list_installed_plugins`, `get_plugin_details`, `delete_plugin`, `list_standalone_apps`, `launch_standalone`, `create_linux_bridge`, `capture_snapshot_start`, `capture_snapshot_finish`, `inject_manual_dna`, `remove_receipt` |
+| **Instalación Local y VSTPacks (5)** | `install_local_file`, `export_vstpack`, `inspect_vstpack`, `restore_vstpack`, `merge_vstpacks` |
+| **Sources Git / GitHub (7)** | `list_sources`, `add_source`, `remove_source`, `create_source_repo`, `get_source_catalog`, `install_from_source`, `upload_to_source` |
+| **Wine / Hosts / Reglas (4)** | `manage_hosts`, `manage_prefix_rules`, `run_winetricks`, `kill_wineserver` |
 
 ### Ejemplo de configuración (`mcp_config.json`)
 
