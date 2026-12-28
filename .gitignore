@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
+*.bak
 push_instructions.md
+instrumentarium-rs/target/
+instrumentarium-rs/windows/Output/

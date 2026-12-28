@@ -1,36 +1,102 @@
 # Instrumentarium
 
-Instrumentarium is a supreme VST plugin companion and manager for Linux and Wine.
+Gestor multiplataforma de plugins VST3 / VST2 / CLAP / Standalone para **Linux (Wine)** y **Windows nativo**, escrito en **Rust** (`egui` / `eframe`), con respaldo en la nube mediante **GitHub Releases (Sources)**, empaquetado **`.vstpack`** con **ZIP64**, y un servidor **MCP** (`instrumentarium-mcp`) para integración con agentes de IA.
 
-It solves the inherent difficulties of installing, managing, and preserving Windows VST plugins under Linux by providing a unified PyQt6 graphical interface. It handles automated unattended installation for Windows installers (.exe, .msi) and seamless drag-and-drop support for compressed VST bundles (.zip, .rar, .7z, .tar.gz).
+> La versión original en Python (`PyQt6`) fue movida a [`deprecated/instrumentarium.py`](deprecated/instrumentarium.py).
 
-Furthermore, Instrumentarium introduces a groundbreaking "Snapshot Tracking" engine. Every time a plugin is installed, Instrumentarium performs a cryptographic diff of the Wine prefix to capture all hidden files, AppData presets, and Windows Registry keys created by the installer.
+## Características principales
 
-This allows users to perfectly package an entire plugin ecosystem into a cross-platform `.vstpack` archive. A `.vstpack` can be imported back into Instrumentarium on another Linux machine, or executed natively on Windows via an included batch script, effectively cloning the exact post-installation state without missing dependencies, licenses, or presets.
+- **Escaneo nativo (PE/COFF):** detecta `VST3`, `VST2`, `CLAP` y apps `Standalone` en prefijos Wine (`~/.wine*`) o en Windows nativo (`C:\`), leyendo fabricante y versión desde los metadatos PE (`pelite`).
+- **Instalador por lotes:** Drag & Drop de `.exe`, `.msi` (`msiexec`), `.vst3`, `.dll`, `.clap`, `.vstpack`, `.vstpack.zst` y archivos comprimidos (`.zip`, `.rar`, `.7z`, `.tar.*`). Detección automática de instaladores silenciosos (Inno Setup, NSIS, InstallShield).
+- **Tracking ADN (Snapshot):** captura archivos creados/modificados y cambios del Registro (incluyendo `REG_BINARY` multilínea y conversión de `str(2):`/`str(7):` de Wine a `hex(2):`/`hex(7):` UTF-16LE válido para Windows).
+- **Empaquetado `.vstpack` / `.vstpack.zst`:**
+  - Soporte **ZIP64** para librerías y bancos > 4 GiB.
+  - Compresión Zstd (`zstd3`, `zstd10`, `zstd19`), ZIP o Store (sin doble compresión cuando se usa Zstd).
+  - Soporte para librerías en **unidades externas** (`external_drives/<X>/...`).
+  - Rutas agnósticas de usuario (`users/User/...`) remapeadas automáticamente al restaurar en otro equipo/SO.
+  - Carpeta temporal configurable desde el menú `⚙` (útil en discos `C:` con poco espacio).
+  - Incluye `install_windows.bat` (con verificación de Administrador, copia dinámica de `drive_c` y `reg.exe import`) e `install_linux.sh`.
+- **Sources en GitHub (Cloud Vault):**
+  - Soporta repos públicos sin `gh` CLI (fallback HTTP con `curl`).
+  - Soporta repos privados con `gh auth login` o pegando un **Personal Access Token** directamente en *Add Source* (también lee `GITHUB_TOKEN`/`GH_TOKEN`).
+  - Normaliza URLs `https://github.com/owner/repo.git`, SSH y `owner/repo`.
+  - División automática en partes (`<archivo>.part001`, `.part002`, ...) para superar el límite de 2 GiB por asset en GitHub Releases.
+  - Guardado incremental de `catalog.json`, reintentos con backoff, cancelación segura y botón **Instalar Todos los Faltantes**.
+- **Soporte nativo en Windows:** manifest UAC (`requireAdministrator`), ícono embebido, restauración directa sobre `C:\`, `reg.exe import`, `hosts` en `C:\Windows\System32\drivers\etc\hosts`, y ejecución sin ventanas de consola (`CREATE_NO_WINDOW`).
+- **Servidor MCP (`instrumentarium-mcp`):** servidor JSON-RPC 2.0 sobre `stdio` para que una IA consulte, gestione Sources, empaquete e instale VSTs.
 
-## Features
+## Compilación
 
-- **Batch Installer**: Drag and drop multiple installers or compressed bundles to install them sequentially.
-- **Smart Silent Mode**: Automatically detects the installer engine (Inno Setup, Nullsoft NSIS, InstallShield) and passes the correct flags to execute installations silently in the background.
-- **State Snapshot Tracking**: Automatically captures files and registry keys created during installation to map them directly to the installed VST.
-- **Manual Capture Mode**: Enter a listening mode to capture post-installation manual modifications (such as applying a crack, replacing a `.dll`, or typing a serial license) and assign them to a plugin's receipt.
-- **Clean Uninstaller**: Uses the captured snapshot data to purge not only the `.dll` but all hidden AppData and tracked registries to keep your prefix clean.
-- **Cross-Platform Exporting**: Export an exact 1:1 clone of a plugin (including licenses and presets) into a `.vstpack`.
+### Linux
 
-## Requirements
+```bash
+cd instrumentarium-rs
+cargo test
+cargo build --release --bins
+```
 
-- Python 3
-- PyQt6 (`python3 -m pip install PyQt6`)
-- pefile (`python3 -m pip install pefile`)
-- Wine (configured in `~/.wine-ableton` or specified via `WINEPREFIX`)
-- Standard extraction utilities (`unzip`, `unrar`, `7z`, `tar`, `bsdtar`)
+Binarios generados:
+- `instrumentarium-rs/target/release/instrumentarium-rs` (GUI)
+- `instrumentarium-rs/target/release/instrumentarium-mcp` (servidor MCP)
 
-## Usage
-
-Simply launch the GUI:
+Para abrir la GUI:
 
 ```bash
 ./instrumentarium
 ```
 
-You can drag and drop `.exe`, `.msi`, `.dll`, `.vst3`, `.clap` or compressed archives directly into the interface.
+### Windows (compilación cruzada desde Linux)
+
+Requiere el target `x86_64-pc-windows-gnu` y `mingw-w64` (`x86_64-w64-mingw32-gcc` y `x86_64-w64-mingw32-windres`):
+
+```bash
+cd instrumentarium-rs
+./build_windows.sh
+```
+
+También existe el script de Inno Setup [`instrumentarium-rs/windows/installer.iss`](instrumentarium-rs/windows/installer.iss) y el workflow de GitHub Actions [`.github/workflows/release.yml`](.github/workflows/release.yml) que compila Linux + Windows (incluyendo `Instrumentarium-Setup.exe`) y publica releases al crear tags `v*`.
+
+## Servidor MCP (`instrumentarium-mcp`)
+
+El servidor MCP expone **12 herramientas** vía `stdio` (JSON-RPC 2.0, protocolo `2024-11-05`):
+
+| Herramienta | Descripción |
+| :--- | :--- |
+| `get_system_info` | SO, prefijo/drive activo, admin, runtime Wine, cantidad de plugins/sources y carpeta temporal |
+| `list_installed_plugins` | Lista plugins instalados (filtros opcionales: `query`, `format`, `source`) |
+| `get_plugin_details` | Archivos, formatos, bundle, recibos ADN y entradas de registro de un plugin |
+| `list_sources` | Lista las Sources de GitHub configuradas |
+| `add_source` | Agrega una Source (`owner/repo` o URL de GitHub) |
+| `create_source_repo` | Crea un repo vault en GitHub vía `gh` y lo agrega a Sources |
+| `get_source_catalog` | Obtiene el catálogo disponible en una Source |
+| `install_from_source` | Descarga e instala paquetes desde una Source (`names?`, `only_missing?`) |
+| `upload_to_source` | Exporta y sube plugins a una Source (con división automática > 1.85 GB) |
+| `export_vstpack` | Exporta plugins a un `.vstpack` / `.vstpack.zst` local |
+| `inspect_vstpack` | Inspecciona manifiesto, archivos y registro de un `.vstpack` sin instalar |
+| `restore_vstpack` | Restaura un `.vstpack` / `.vstpack.zst` local en el prefijo o Windows |
+
+### Ejemplo de configuración (`mcp_config.json`)
+
+```json
+{
+  "mcpServers": {
+    "instrumentarium": {
+      "command": "/ruta/a/instrumentarium-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+En Windows:
+
+```json
+{
+  "mcpServers": {
+    "instrumentarium": {
+      "command": "C:\\Program Files\\Instrumentarium\\instrumentarium-mcp.exe",
+      "args": []
+    }
+  }
+}
+```

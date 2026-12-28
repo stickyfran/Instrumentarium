@@ -1,0 +1,34 @@
+[package]
+name = "instrumentarium-rs"
+version = "0.1.0"
+edition = "2021"
+description = "VST & Plugin Manager for Wine/Linux and Windows (.vstpack)"
+
+[lib]
+name = "instrumentarium_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "instrumentarium-rs"
+path = "src/main.rs"
+
+[[bin]]
+name = "instrumentarium-mcp"
+path = "src/bin/instrumentarium-mcp.rs"
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+walkdir = "2.5"
+rfd = "0.15"
+pelite = "0.10"
+zip = "2.2"
+zstd = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

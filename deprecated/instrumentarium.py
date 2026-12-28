@@ -37,7 +37,7 @@ except ImportError:
     HAS_PEFILE = False
 
 
-def get_wine_prefix() -> str:
+def get_wine_prefix() ->str:
     if os.environ.get("ABLETON_WINEPREFIX"):
         return os.path.abspath(os.path.expanduser(os.environ["ABLETON_WINEPREFIX"]))
     if os.environ.get("WINEPREFIX"):
@@ -45,7 +45,35 @@ def get_wine_prefix() -> str:
     return os.path.expanduser("~/.wine-ableton")
 
 
-def get_wine_root() -> str:
+def atomic_write_json(path: str, data: dict) -> None:
+    """Write JSON atomically via a temporary file in the target directory."""
+    target_dir = os.path.dirname(os.path.abspath(path))
+    os.makedirs(target_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=target_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def safe_remove_path(path: str) -> None:
+    """Remove a file, symlink, or directory safely without following symlinks."""
+    if os.path.islink(path) or os.path.isfile(path):
+        os.unlink(path)
+    elif os.path.isdir(path):
+        shutil.rmtree(path)
+
+
+def get_wine_root() ->str:
     if os.environ.get("ABLETON_WINE_ROOT") and os.path.isfile(os.path.join(os.environ["ABLETON_WINE_ROOT"], "bin", "wine")):
         return os.path.abspath(os.path.expanduser(os.environ["ABLETON_WINE_ROOT"]))
     
@@ -53,7 +81,7 @@ def get_wine_root() -> str:
     candidates = glob.glob(os.path.join(opt_dir, "wine-d2d1-nspa-*"))
     valid = []
     for c in candidates:
-        if "rollback" in c or "failed" in c:
+        if "rollback"in c or "failed"in c:
             continue
         if os.path.isfile(os.path.join(c, "bin", "wine")):
             valid.append(c)
@@ -69,13 +97,13 @@ def get_wine_root() -> str:
 
 
 
-def get_drive_c_path(wine_prefix: str, is_windows: bool = False) -> str:
+def get_drive_c_path(wine_prefix: str, is_windows: bool = False) ->str:
     if is_windows or sys.platform == "win32":
         return os.environ.get("SystemDrive", "C:") + "\\\\"
     return os.path.join(wine_prefix, "drive_c")
 
 
-def get_wine_users(drive_c: str) -> list:
+def get_wine_users(drive_c: str) ->list:
     users = []
     users_dir = os.path.join(drive_c, "users")
     if os.path.isdir(users_dir):
@@ -87,7 +115,7 @@ def get_wine_users(drive_c: str) -> list:
     return users
 
 
-def get_primary_wine_user(drive_c: str) -> str:
+def get_primary_wine_user(drive_c: str) ->str:
     users = get_wine_users(drive_c)
     host_user = os.environ.get("USER", os.environ.get("USERNAME", ""))
     for u in users:
@@ -96,7 +124,7 @@ def get_primary_wine_user(drive_c: str) -> str:
     return users[0] if users else "user"
 
 
-def to_agnostic_relpath(rel_path: str) -> str:
+def to_agnostic_relpath(rel_path: str) ->str:
     """Converts local user directory paths (users/kes/...) to neutral agnostic paths (users/User/...)
     so that user profile names are never leaked into .vstpack bundles or UI agnostic paths."""
     if not rel_path:
@@ -110,7 +138,7 @@ def to_agnostic_relpath(rel_path: str) -> str:
     return rel_path
 
 
-def is_product_tracked(product: dict, wine_prefix: str) -> bool:
+def is_product_tracked(product: dict, wine_prefix: str) ->bool:
     tracker_dir = os.path.join(wine_prefix, ".vst_tracker")
     if not os.path.isdir(tracker_dir):
         return False
@@ -122,7 +150,7 @@ def is_product_tracked(product: dict, wine_prefix: str) -> bool:
         for rf in os.listdir(tracker_dir):
             if rf.endswith(".json"):
                 rf_stem = os.path.splitext(rf)[0].lower()
-                name_match = (rf_stem == p_name_clean or rf_stem.startswith(f"{p_name_clean}_"))
+                name_match = (rf_stem == p_name_clean)
                 if p_name_clean and name_match:
                     return True
                 try:
@@ -144,7 +172,7 @@ def is_product_tracked(product: dict, wine_prefix: str) -> bool:
     return False
 
 
-def human_readable_size(size_bytes: int) -> str:
+def human_readable_size(size_bytes: int) ->str:
     if size_bytes < 1024:
         return f"{size_bytes} B"
     elif size_bytes < 1024 * 1024:
@@ -170,7 +198,7 @@ def get_system_icon(name: str, fallback_emoji: str = "") -> QtGui.QIcon:
     return QtGui.QIcon()
 
 
-def get_pe_metadata(file_path: str) -> dict:
+def get_pe_metadata(file_path: str) ->dict:
     meta = {
         "vendor": "Desconocido",
         "product": os.path.splitext(os.path.basename(file_path))[0],
@@ -203,11 +231,11 @@ def get_pe_metadata(file_path: str) -> dict:
         try:
             with open(modinfo, "r", encoding="utf-8", errors="ignore") as f:
                 data = json.load(f)
-                if "Vendor" in data:
+                if "Vendor"in data:
                     meta["vendor"] = data["Vendor"]
-                if "Name" in data:
+                if "Name"in data:
                     meta["product"] = data["Name"]
-                if "Version" in data:
+                if "Version"in data:
                     meta["version"] = data["Version"]
                 return meta
         except Exception:
@@ -227,14 +255,14 @@ def get_pe_metadata(file_path: str) -> dict:
                             for k, v in st.entries.items():
                                 key = k.decode('utf-8', errors='ignore').strip()
                                 val = v.decode('utf-8', errors='ignore').strip()
-                                if key == "CompanyName" and val:
+                                if key == "CompanyName"and val:
                                     cleaned = re.split(r"[/,;]", val)[0].strip()
                                     meta["vendor"] = cleaned if cleaned else val
-                                elif key == "ProductName" and val:
+                                elif key == "ProductName"and val:
                                     meta["product"] = val
-                                elif key == "FileVersion" and val:
+                                elif key == "FileVersion"and val:
                                     meta["version"] = val
-                                elif key == "FileDescription" and val:
+                                elif key == "FileDescription"and val:
                                     meta["description"] = val
     except Exception:
         pass
@@ -242,38 +270,43 @@ def get_pe_metadata(file_path: str) -> dict:
     return meta
 
 
-def extract_archive(archive_path: str, target_dir: str) -> bool:
+def extract_archive(archive_path: str, target_dir: str) ->bool:
     ext = os.path.splitext(archive_path)[1].lower()
     try:
         if ext in [".zip", ".vstpack"]:
             try:
+                base_real = os.path.realpath(target_dir)
                 with zipfile.ZipFile(archive_path, 'r') as zf:
+                    for member in zf.namelist():
+                        dest_real = os.path.realpath(os.path.join(base_real, member))
+                        if dest_real != base_real and not dest_real.startswith(base_real + os.sep):
+                            raise ValueError(f"Unsafe zip path: {member}")
                     zf.extractall(target_dir)
                 return True
             except Exception:
                 pass
             if shutil.which("unzip"):
-                subprocess.run(["unzip", "-q", "-o", archive_path, "-d", target_dir], check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(["unzip", "-q", "-o", archive_path, "-d", target_dir], check=True, timeout=300, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return True
         elif ext == ".rar":
             if shutil.which("unrar"):
-                subprocess.run(["unrar", "x", "-p-", "-inul", "-y", archive_path, target_dir + "/"], check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(["unrar", "x", "-p-", "-inul", "-y", archive_path, target_dir + "/"], check=True, timeout=300, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return True
             elif shutil.which("7z"):
-                subprocess.run(["7z", "x", "-p-", "-y", f"-o{target_dir}", archive_path], check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(["7z", "x", "-p-", "-y", f"-o{target_dir}", archive_path], check=True, timeout=300, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return True
             elif shutil.which("unar"):
-                subprocess.run(["unar", "-p", "-", "-q", "-f", "-o", target_dir, archive_path], check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(["unar", "-p", "-", "-q", "-f", "-o", target_dir, archive_path], check=True, timeout=300, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return True
         elif ext in [".7z", ".tar", ".gz", ".xz", ".bz2", ".tgz"]:
             if shutil.which("bsdtar"):
-                subprocess.run(["bsdtar", "-xf", archive_path, "-C", target_dir], check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(["bsdtar", "-xf", archive_path, "-C", target_dir], check=True, timeout=300, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return True
             elif shutil.which("tar") and ext != ".7z":
-                subprocess.run(["tar", "-xf", archive_path, "-C", target_dir], check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(["tar", "-xf", archive_path, "-C", target_dir], check=True, timeout=300, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return True
             elif shutil.which("7z"):
-                subprocess.run(["7z", "x", "-p-", "-y", f"-o{target_dir}", archive_path], check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(["7z", "x", "-p-", "-y", f"-o{target_dir}", archive_path], check=True, timeout=300, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return True
     except Exception:
         pass
@@ -282,9 +315,9 @@ def extract_archive(archive_path: str, target_dir: str) -> bool:
         if shutil.which(tool):
             try:
                 if tool in ["7z", "7za"]:
-                    subprocess.run([tool, "x", "-p-", "-y", f"-o{target_dir}", archive_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, check=True)
+                    subprocess.run([tool, "x", "-p-", "-y", f"-o{target_dir}", archive_path], timeout=300, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, check=True)
                 else:
-                    subprocess.run([tool, "-p", "-", "-q", "-f", "-o", target_dir, archive_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, check=True)
+                    subprocess.run([tool, "-p", "-", "-q", "-f", "-o", target_dir, archive_path], timeout=300, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, check=True)
                 return True
             except Exception:
                 continue
@@ -292,18 +325,18 @@ def extract_archive(archive_path: str, target_dir: str) -> bool:
     return False
 
 
-def should_ignore_snapshot_path(fp: str) -> bool:
+def should_ignore_snapshot_path(fp: str) ->bool:
     """Filters out transient installer caches and tracker receipts from tracking diffs."""
     norm = fp.replace("\\", "/").lower()
-    if "/.vst_tracker/" in norm or norm.endswith("/.vst_tracker") or ".vst_tracker" in norm.split("/"):
+    if "/.vst_tracker/"in norm or norm.endswith("/.vst_tracker") or ".vst_tracker"in norm.split("/"):
         return True
-    if "/windows/temp/" in norm or "/appdata/local/temp/" in norm or "/users/temp/" in norm:
+    if "/windows/temp/"in norm or "/appdata/local/temp/"in norm or "/users/temp/"in norm:
         return True
-    if "/inetcache/" in norm or "/crashdumps/" in norm or "/cryptneturlcache/" in norm:
+    if "/inetcache/"in norm or "/crashdumps/"in norm or "/cryptneturlcache/"in norm:
         return True
     if norm.endswith(".tmp") or norm.endswith(".log") or norm.endswith("wineserver.pid") or norm.endswith("wine_server_lock"):
         return True
-    if "/throttle_store/" in norm or norm.endswith("throttle_store"):
+    if "/throttle_store/"in norm or norm.endswith("throttle_store"):
         return True
     return False
 
@@ -357,7 +390,7 @@ def walk_prefix_files(drive_c: str):
                 pass
 
 
-def take_prefix_snapshot(prefix: str, wine_root: str = "") -> dict:
+def take_prefix_snapshot(prefix: str, wine_root: str = "") ->dict:
     """Takes a snapshot of the prefix filesystem and registry state."""
     sync_wineserver(wine_root, prefix, timeout=10)
 
@@ -385,7 +418,7 @@ def take_prefix_snapshot(prefix: str, wine_root: str = "") -> dict:
     return {"files": files, "reg": reg_state}
 
 
-def compute_snapshot_diff(before: dict, prefix: str, wine_root: str = "") -> dict:
+def compute_snapshot_diff(before: dict, prefix: str, wine_root: str = "") ->dict:
     """Computes exact new files and registry entries created during an installation."""
     sync_wineserver(wine_root, prefix, timeout=10)
 
@@ -401,7 +434,7 @@ def compute_snapshot_diff(before: dict, prefix: str, wine_root: str = "") -> dic
                 new_files.append(fp)
             else:
                 try:
-                    if os.path.getmtime(fp) > before_files[fp]:
+                    if os.path.getmtime(fp) >before_files[fp]:
                         new_files.append(fp)
                 except Exception:
                     pass
@@ -542,7 +575,7 @@ class InstallWorker(QtCore.QThread):
 
             try:
                 # 0. VSTPack Manifest Restore
-                if filename == "manifest.json" and os.path.isfile(file_path):
+                if filename == "manifest.json"and os.path.isfile(file_path):
                     self.log_message.emit(f"Restaurando paquete de migración .vstpack...")
                     base_dir = os.path.dirname(file_path)
                     drive_src = os.path.join(base_dir, "drive_c")
@@ -595,13 +628,13 @@ class InstallWorker(QtCore.QThread):
                                 with open(temp_reg, "w", encoding="utf-8") as wf:
                                     wf.write(patched_reg)
 
-                            subprocess.run([wine_bin, "regedit", temp_reg], env=env)
+                            subprocess.run([wine_bin, "regedit", temp_reg], env=env, timeout=60)
                             try:
                                 os.remove(temp_reg)
                             except Exception:
                                 pass
                         except Exception:
-                            subprocess.run([wine_bin, "regedit", reg_src], env=env)
+                            subprocess.run([wine_bin, "regedit", reg_src], env=env, timeout=60)
 
                         self.log_message.emit("✓ Registro de Windows restaurado.")
                         
@@ -634,8 +667,7 @@ class InstallWorker(QtCore.QThread):
                                 "reg_lines_count": 0,
                                 "reg_diff": []
                             }
-                            with open(receipt_path, "w", encoding="utf-8") as rpf:
-                                json.dump(receipt_data, rpf, indent=2)
+                            atomic_write_json(receipt_path, receipt_data)
                     except Exception as e:
                         pass
 
@@ -645,11 +677,8 @@ class InstallWorker(QtCore.QThread):
                 # 1. VST3 File or Bundle
                 if file_path.lower().endswith(".vst3"):
                     dest = os.path.join(vst3_dest, filename)
-                    if os.path.exists(dest):
-                        if os.path.isdir(dest):
-                            shutil.rmtree(dest)
-                        else:
-                            os.remove(dest)
+                    if os.path.lexists(dest):
+                        safe_remove_path(dest)
                     if os.path.isdir(file_path):
                         shutil.copytree(file_path, dest)
                     else:
@@ -685,11 +714,8 @@ class InstallWorker(QtCore.QThread):
                 # 2. VST2 DLL
                 elif file_path.lower().endswith(".dll"):
                     dest = os.path.join(vst2_dest, filename)
-                    if os.path.exists(dest):
-                        if os.path.isdir(dest):
-                            shutil.rmtree(dest)
-                        else:
-                            os.remove(dest)
+                    if os.path.lexists(dest):
+                        safe_remove_path(dest)
                     shutil.copy2(file_path, dest)
 
                     # Track installed VST2 DLL
@@ -712,11 +738,8 @@ class InstallWorker(QtCore.QThread):
                 # 3. CLAP Plugin
                 elif file_path.lower().endswith(".clap"):
                     dest = os.path.join(clap_dest, filename)
-                    if os.path.exists(dest):
-                        if os.path.isdir(dest):
-                            shutil.rmtree(dest)
-                        else:
-                            os.remove(dest)
+                    if os.path.lexists(dest):
+                        safe_remove_path(dest)
                     if os.path.isdir(file_path):
                         shutil.copytree(file_path, dest)
                     else:
@@ -761,11 +784,11 @@ class InstallWorker(QtCore.QThread):
                         try:
                             with open(file_path, "rb") as ef:
                                 head = ef.read(1024 * 512)
-                                if b"Inno Setup" in head:
+                                if b"Inno Setup"in head:
                                     installer_type = "inno"
-                                elif b"Nullsoft" in head or b"NSIS" in head:
+                                elif b"Nullsoft"in head or b"NSIS"in head:
                                     installer_type = "nsis"
-                                elif b"InstallShield" in head:
+                                elif b"InstallShield"in head:
                                     installer_type = "installshield"
                         except Exception:
                             pass
@@ -833,14 +856,14 @@ class InstallWorker(QtCore.QThread):
         self.finished.emit()
 
 
-def extract_wine_registry_keys(wine_prefix: str, keys_to_export: set, receipts: list = None, is_windows: bool = False) -> str:
+def extract_wine_registry_keys(wine_prefix: str, keys_to_export: set, receipts: list = None, is_windows: bool = False) ->str:
     """Extracts Windows Registry keys cleanly in pure Python from Wine's user.reg and system.reg,
     and merges any captured diffs from receipts, with ZERO Wine GUI popups or processes."""
     output_lines = ["Windows Registry Editor Version 5.00\n"]
     seen_sections = set()
     wine_users = get_wine_users(os.path.join(wine_prefix, "drive_c")) if not is_windows else []
 
-    def sanitize_registry_line(line_str: str) -> str:
+    def sanitize_registry_line(line_str: str) ->str:
         for u_name in wine_users:
             pat = r'([Cc]:(?:\\\\|\\|/)+[Uu][Ss][Ee][Rr][Ss](?:\\\\|\\|/)+)' + re.escape(u_name) + r'((?:\\\\|\\|/)+|$)'
             line_str = re.sub(pat, r'\g<1>User\2', line_str)
@@ -862,7 +885,7 @@ def extract_wine_registry_keys(wine_prefix: str, keys_to_export: set, receipts: 
                             seen_sections.add(sec_header)
                             output_lines.append(f"\n[{sec_header}]\n")
                     elif line_clean and not line_clean.startswith("Windows Registry Editor"):
-                        output_lines.append(sanitize_registry_line(line) + ("\n" if not line.endswith("\n") else ""))
+                        output_lines.append(sanitize_registry_line(line) + ("\n"if not line.endswith("\n") else ""))
 
     if is_windows:
         return "".join(output_lines)
@@ -907,10 +930,10 @@ def extract_wine_registry_keys(wine_prefix: str, keys_to_export: set, receipts: 
             with open(reg_path, "r", encoding="utf-8", errors="ignore") as f:
                 for line in f:
                     stripped = line.strip()
-                    if stripped.startswith("[") and "]" in stripped:
+                    if stripped.startswith("[") and "]"in stripped:
                         raw_sec = stripped[1:stripped.rfind("]")].replace("/", "\\")
                         raw_sec_clean = raw_sec.split("]")[0].strip()
-                        current_full_sec = f"{default_hive}\\{raw_sec_clean}" if not raw_sec_clean.startswith("HKEY_") else raw_sec_clean
+                        current_full_sec = f"{default_hive}\\{raw_sec_clean}"if not raw_sec_clean.startswith("HKEY_") else raw_sec_clean
                         current_full_sec = re.sub(r'\\+', r'\\', current_full_sec)
                         sec_lower = re.sub(r'\\+', r'\\', raw_sec_clean.lower())
 
@@ -949,7 +972,7 @@ def create_vstpack_bundle(target_archive, products, wine_prefix, wine_root, is_w
         manifest = {
             "version": "1.0",
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "source_os": "Windows (Native)" if is_windows else "Linux (Wine)",
+            "source_os": "Windows (Native)"if is_windows else "Linux (Wine)",
             "compatibility": ["Linux (Instrumentarium)", "Windows 10/11 (Native)"],
             "products": []
         }
@@ -1156,7 +1179,7 @@ echo.
 :: 1. Copiar VST3
 if exist "drive_c\Program Files\Common Files\VST3" (
     echo [1/6] Copiando plugins VST3...
-    if not exist "%CommonProgramFiles%\VST3" mkdir "%CommonProgramFiles%\VST3"
+    if not exist "%CommonProgramFiles%\VST3"mkdir "%CommonProgramFiles%\VST3"
     xcopy /E /I /Y "drive_c\Program Files\Common Files\VST3\*" "%CommonProgramFiles%\VST3\" >nul
     echo   [OK] VST3 instalados en %CommonProgramFiles%\VST3
 )
@@ -1164,7 +1187,7 @@ if exist "drive_c\Program Files\Common Files\VST3" (
 :: 2. Copiar VST2 (x64)
 if exist "drive_c\Program Files\VSTPlugins" (
     echo [2/6] Copiando plugins VST2 (x64)...
-    if not exist "%ProgramFiles%\VSTPlugins" mkdir "%ProgramFiles%\VSTPlugins"
+    if not exist "%ProgramFiles%\VSTPlugins"mkdir "%ProgramFiles%\VSTPlugins"
     xcopy /E /I /Y "drive_c\Program Files\VSTPlugins\*" "%ProgramFiles%\VSTPlugins\" >nul
     echo   [OK] VST2 instalados en %ProgramFiles%\VSTPlugins
 )
@@ -1172,7 +1195,7 @@ if exist "drive_c\Program Files\VSTPlugins" (
 :: 3. Copiar CLAP
 if exist "drive_c\Program Files\Common Files\CLAP" (
     echo [3/6] Copiando plugins CLAP...
-    if not exist "%CommonProgramFiles%\CLAP" mkdir "%CommonProgramFiles%\CLAP"
+    if not exist "%CommonProgramFiles%\CLAP"mkdir "%CommonProgramFiles%\CLAP"
     xcopy /E /I /Y "drive_c\Program Files\Common Files\CLAP\*" "%CommonProgramFiles%\CLAP\" >nul
     echo   [OK] CLAP instalados en %CommonProgramFiles%\CLAP
 )
@@ -1187,11 +1210,11 @@ if exist "drive_c\ProgramData" (
 :: 5. Copiar datos de usuario (AppData / Documents / Public Documents)
 echo [5/6] Copiando presets, librerias y configuraciones de usuario...
 if exist "drive_c\users\Public\Documents" (
-    if not exist "%PUBLIC%\Documents" mkdir "%PUBLIC%\Documents"
+    if not exist "%PUBLIC%\Documents"mkdir "%PUBLIC%\Documents"
     xcopy /E /I /Y "drive_c\users\Public\Documents\*" "%PUBLIC%\Documents\" >nul
 )
 for /D %%U in ("drive_c\users\*") do (
-    if /I not "%%~nxU"=="Public" if /I not "%%~nxU"=="Default" if /I not "%%~nxU"=="Default User" if /I not "%%~nxU"=="All Users" (
+    if /I not "%%~nxU"=="Public"if /I not "%%~nxU"=="Default"if /I not "%%~nxU"=="Default User"if /I not "%%~nxU"=="All Users" (
         if exist "%%U\AppData\Roaming" (
             xcopy /E /I /Y "%%U\AppData\Roaming\*" "%APPDATA%\" >nul
         )
@@ -1222,7 +1245,7 @@ echo.
 echo ========================================================
 echo   Instalacion completada con exito en Windows!
 echo ========================================================
-echo Abre Ableton Live, ve a Preferencias ^> Plug-ins y reescanea.
+echo Abre Ableton Live, ve a Preferencias ^>Plug-ins y reescanea.
 pause
 """
         with open(os.path.join(temp_dir, "install_windows.bat"), "w", encoding="latin-1", errors="ignore") as bf:
@@ -1237,8 +1260,8 @@ PREFIX="${ABLETON_WINEPREFIX:-${WINEPREFIX:-$HOME/.wine-ableton}}"
 here="$(cd "$(dirname "$0")" && pwd)"
 
 echo "========================================================"
-echo "  Instrumentarium VSTPack - Restaurador de Plugins para Linux"
-echo "  Prefijo destino: $PREFIX"
+echo "Instrumentarium VSTPack - Restaurador de Plugins para Linux"
+echo "Prefijo destino: $PREFIX"
 echo "========================================================"
 
 mkdir -p "$PREFIX/drive_c"
@@ -1255,7 +1278,7 @@ if [ -d "$here/drive_c" ]; then
     done
 
     # 2. Mapear datos de usuario (AppData, Documents) al usuario activo del prefijo destino
-    TARGET_USER="$(ls "$PREFIX/drive_c/users" 2>/dev/null | grep -viE '^(public|default|all users|default user)$' | head -n 1 || echo "${USER:-user}")"
+    TARGET_USER="$(ls "$PREFIX/drive_c/users"2>/dev/null | grep -viE '^(public|default|all users|default user)$' | head -n 1 || echo "${USER:-user}")"
     if [ -d "$here/drive_c/users" ]; then
         for udir in "$here/drive_c/users"/*; do
             if [ -d "$udir" ]; then
@@ -1270,7 +1293,7 @@ if [ -d "$here/drive_c" ]; then
             fi
         done
     fi
-    echo "  [OK] Archivos y datos de usuario restaurados."
+    echo "[OK] Archivos y datos de usuario restaurados."
 fi
 
 if [ -f "$here/registry.reg" ]; then
@@ -1278,7 +1301,7 @@ if [ -f "$here/registry.reg" ]; then
     WINE_ROOT="$(ls -d "$HOME/.local/opt"/wine-d2d1-nspa-* 2>/dev/null | grep -v 'rollback' | sort -V | tail -1 || true)"
     WINE_BIN="${WINE_ROOT:-/usr}/bin/wine"
     if [ -x "$WINE_BIN" ]; then
-        TARGET_USER="$(ls "$PREFIX/drive_c/users" 2>/dev/null | grep -viE '^(public|default|all users|default user)$' | head -n 1 || echo "${USER:-user}")"
+        TARGET_USER="$(ls "$PREFIX/drive_c/users"2>/dev/null | grep -viE '^(public|default|all users|default user)$' | head -n 1 || echo "${USER:-user}")"
         TEMP_REG="/tmp/vstpack_restore_$$.reg"
         if command -v python3 >/dev/null 2>&1; then
             python3 -c "
@@ -1299,20 +1322,20 @@ if is_u16:
 else:
     with open('$TEMP_REG', 'w', encoding='utf-8') as f:
         f.write(t)
-" 2>/dev/null || cp "$here/registry.reg" "$TEMP_REG"
+"2>/dev/null || cp "$here/registry.reg" "$TEMP_REG"
         else
             cp "$here/registry.reg" "$TEMP_REG"
         fi
-        WINEPREFIX="$PREFIX" WINEDEBUG=-all "$WINE_BIN" regedit "$TEMP_REG"
-        rm -f "$TEMP_REG" 2>/dev/null || true
-        echo "  [OK] Registro actualizado."
+        WINEPREFIX="$PREFIX"WINEDEBUG=-all "$WINE_BIN"regedit "$TEMP_REG"
+        rm -f "$TEMP_REG"2>/dev/null || true
+        echo "[OK] Registro actualizado."
     else
-        echo "  [!] No se pudo invocar wine automáticamente para inyectar registry.reg."
+        echo "[!] No se pudo invocar wine automáticamente para inyectar registry.reg."
     fi
 fi
 
 echo "========================================================"
-echo "  Restauracion finalizada con exito en Linux!"
+echo "Restauracion finalizada con exito en Linux!"
 echo "========================================================"
 """
         sh_path = os.path.join(temp_dir, "install_linux.sh")
@@ -1328,7 +1351,7 @@ Este paquete contiene plugins VST2, VST3, CLAP, presets, datos de usuario y regi
 ## Cómo instalar en Windows:
 1. Descomprime este archivo `.vstpack` (o cámbiale la extensión a `.zip`).
 2. Haz doble clic en `install_windows.bat`.
-3. Abre Ableton Live en Windows y ve a Preferencias > Plug-ins > Rescan.
+3. Abre Ableton Live en Windows y ve a Preferencias >Plug-ins >Rescan.
 
 ## Cómo instalar en Linux:
 1. Arrastra este archivo `.vstpack` directamente a la aplicación `instrumentarium`.
@@ -1395,7 +1418,7 @@ class ExportWorker(QtCore.QThread):
             self.finished.emit(False, str(e))
 
 
-def format_file_size(size_bytes: int) -> str:
+def format_file_size(size_bytes: int) ->str:
     """Formats bytes into human readable string (KB, MB, GB)."""
     if size_bytes < 1024:
         return f"{size_bytes} B"
@@ -1407,7 +1430,7 @@ def format_file_size(size_bytes: int) -> str:
         return f"{size_bytes / (1024 * 1024 * 1024):.2f} GB"
 
 
-def get_product_detailed_info(product: dict, wine_prefix: str) -> dict:
+def get_product_detailed_info(product: dict, wine_prefix: str) ->dict:
     """Gathers all binaries, receipts, documents/preset files, AppData, and registry keys for a product."""
     drive_c = get_drive_c_path(wine_prefix)
     p_files = list(product.get("files", []))
@@ -1506,19 +1529,19 @@ def get_product_detailed_info(product: dict, wine_prefix: str) -> dict:
 
             # Category
             norm = fp.replace("\\", "/").lower()
-            if ".vst3" in norm:
+            if ".vst3"in norm:
                 cat = "Binario VST3"
-            elif ".dll" in norm:
+            elif ".dll"in norm:
                 cat = "Binario VST2 (DLL)"
-            elif ".clap" in norm:
+            elif ".clap"in norm:
                 cat = "Binario CLAP"
-            elif ".exe" in norm:
+            elif ".exe"in norm:
                 cat = "Standalone / Utilidad"
-            elif "/documents/" in norm or "/documentos/" in norm:
+            elif "/documents/"in norm or "/documentos/"in norm:
                 cat = "Presets / Librería (Documentos)"
-            elif "/appdata/roaming/" in norm or "/appdata/local/" in norm:
+            elif "/appdata/roaming/"in norm or "/appdata/local/"in norm:
                 cat = "Configuración / Datos (AppData)"
-            elif "/programdata/" in norm:
+            elif "/programdata/"in norm:
                 cat = "Datos Compartidos (ProgramData)"
             else:
                 cat = "Otro Archivo"
@@ -1540,23 +1563,23 @@ def get_product_detailed_info(product: dict, wine_prefix: str) -> dict:
         "files": classified_files,
         "receipts": receipts,
         "reg_lines": reg_lines,
-        "is_tracked": len(receipts) > 0,
+        "is_tracked": len(receipts) >0,
         "total_size": sum(f["size"] for f in classified_files)
     }
 
 
-def inspect_vstpack_data(vstpack_path: str) -> dict:
+def inspect_vstpack_data(vstpack_path: str) ->dict:
     """Extracts manifest, file list with uncompressed sizes, and registry contents from a .vstpack archive."""
     with zipfile.ZipFile(vstpack_path, "r") as z:
         manifest = {}
-        if "manifest.json" in z.namelist():
+        if "manifest.json"in z.namelist():
             try:
                 manifest = json.loads(z.read("manifest.json").decode("utf-8"))
             except Exception:
                 pass
 
         reg_content = ""
-        if "registry.reg" in z.namelist():
+        if "registry.reg"in z.namelist():
             try:
                 raw_reg = z.read("registry.reg")
                 import codecs
@@ -1599,8 +1622,8 @@ class ProductDetailsDialog(QtWidgets.QDialog):
         self.resize(980, 700)
 
         self.main_layout = QtWidgets.QVBoxLayout(self)
-        self.main_layout.setContentsMargins(14, 14, 14, 14)
-        self.main_layout.setSpacing(10)
+        self.main_layout.setContentsMargins(16, 16, 16, 16)
+        self.main_layout.setSpacing(8)
 
         if self.vstpack_path:
             self.setWindowTitle(f"Inspección de Paquete: {os.path.basename(self.vstpack_path)}")
@@ -1711,7 +1734,7 @@ class ProductDetailsDialog(QtWidgets.QDialog):
             desc_parts.append(f"• {len(reg_lines_to_remove)} entrada(s) de registro")
 
         confirm_msg = (
-            f"¿Deseas desvincular del ADN de '{p_name}' los siguientes {total_elements} elementos seleccionados?\n\n"
+            f"¿Deseas desvincular del ADN de '{p_name}'los siguientes {total_elements} elementos seleccionados?\n\n"
             + "\n".join(desc_parts) + "\n\n"
             "Nota: Los archivos físicos en tu disco y el registro de Wine permanecerán intactos; "
             "solo se desvincularán del ADN y de futuras exportaciones a .vstpack."
@@ -1805,7 +1828,7 @@ class ProductDetailsDialog(QtWidgets.QDialog):
         confirm = QtWidgets.QMessageBox.question(
             self,
             "Eliminar Recibo de ADN",
-            f"¿Estás seguro de eliminar el recibo histórico '{receipt_filename}' del ADN de '{p_name}'?\n\n"
+            f"¿Estás seguro de eliminar el recibo histórico '{receipt_filename}'del ADN de '{p_name}'?\n\n"
             "Se desvincularán todos los archivos y entradas de registro capturadas en esta sesión.\n\n"
             "(Los archivos físicos en disco NO se borrarán).",
             QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No
@@ -1817,7 +1840,7 @@ class ProductDetailsDialog(QtWidgets.QDialog):
         if os.path.isfile(rpath):
             try:
                 os.remove(rpath)
-                QtWidgets.QMessageBox.information(self, "Recibo Eliminado", f"El recibo '{receipt_filename}' fue eliminado con éxito del ADN.")
+                QtWidgets.QMessageBox.information(self, "Recibo Eliminado", f"El recibo '{receipt_filename}'fue eliminado con éxito del ADN.")
             except Exception as e:
                 QtWidgets.QMessageBox.critical(self, "Error al Eliminar", f"No se pudo eliminar el recibo:\n{e}")
         self.refresh_from_product()
@@ -1866,7 +1889,7 @@ class ProductDetailsDialog(QtWidgets.QDialog):
         header_card = QtWidgets.QFrame()
         header_card.setObjectName("HeaderFrame")
         h_layout = QtWidgets.QHBoxLayout(header_card)
-        h_layout.setContentsMargins(14, 12, 14, 12)
+        h_layout.setContentsMargins(16, 12, 16, 12)
 
         v_title = QtWidgets.QVBoxLayout()
         lbl_name = QtWidgets.QLabel(f"<h2>{p.get('name', 'Plugin')}</h2>")
@@ -1876,8 +1899,8 @@ class ProductDetailsDialog(QtWidgets.QDialog):
         ver = p.get('version', '')
         fmt_str = " • ".join(p.get('formats', ['VST3']))
         total_sz = format_file_size(data["total_size"])
-        status_text = f"✓ Rastreado ({len(receipts)} recibos en ADN)" if data["is_tracked"] else "⚠️ No Rastreado (Solo binario base)"
-        status_color = "#16a34a" if data["is_tracked"] else "#f59e0b"
+        status_text = f"✓ Rastreado ({len(receipts)} recibos en ADN)"if data["is_tracked"] else "No Rastreado (Solo binario base)"
+        status_color = "#16a34a"if data["is_tracked"] else "#f59e0b"
 
         meta_lbl = QtWidgets.QLabel(
             f"<b>Fabricante:</b> {vendor}  |  "
@@ -1900,11 +1923,11 @@ class ProductDetailsDialog(QtWidgets.QDialog):
         # Tab 1: Files
         tab_files = QtWidgets.QWidget()
         tf_layout = QtWidgets.QVBoxLayout(tab_files)
-        tf_layout.setContentsMargins(6, 8, 6, 6)
+        tf_layout.setContentsMargins(8, 8, 8, 8)
 
         search_h = QtWidgets.QHBoxLayout()
         txt_search = QtWidgets.QLineEdit()
-        txt_search.setPlaceholderText("🔍 Filtrar archivos, presets o extensiones (.SerumPreset, .vst3, etc.)...")
+        txt_search.setPlaceholderText("Filtrar archivos, presets o extensiones (.SerumPreset, .vst3, etc.)...")
         txt_search.setClearButtonEnabled(True)
         search_h.addWidget(txt_search)
         tf_layout.addLayout(search_h)
@@ -2046,7 +2069,7 @@ class ProductDetailsDialog(QtWidgets.QDialog):
         # Tab 2: Registry
         tab_reg = QtWidgets.QWidget()
         tr_layout = QtWidgets.QVBoxLayout(tab_reg)
-        tr_layout.setContentsMargins(6, 8, 6, 6)
+        tr_layout.setContentsMargins(8, 8, 8, 8)
 
         txt_reg = QtWidgets.QPlainTextEdit()
         txt_reg.setReadOnly(True)
@@ -2074,12 +2097,12 @@ class ProductDetailsDialog(QtWidgets.QDialog):
         # Tab 3: Receipts / History Tree
         tab_hist = QtWidgets.QWidget()
         th_layout = QtWidgets.QVBoxLayout(tab_hist)
-        th_layout.setContentsMargins(6, 8, 6, 6)
+        th_layout.setContentsMargins(8, 8, 8, 8)
         th_layout.setSpacing(8)
 
         hist_top_bar = QtWidgets.QHBoxLayout()
         txt_hist_search = QtWidgets.QLineEdit()
-        txt_hist_search.setPlaceholderText("🔍 Filtrar en el historial de ADN (archivos, claves de registro, eventos, fechas)...")
+        txt_hist_search.setPlaceholderText("Filtrar en el historial de ADN (archivos, claves de registro, eventos, fechas)...")
         txt_hist_search.setClearButtonEnabled(True)
         hist_top_bar.addWidget(txt_hist_search)
 
@@ -2131,19 +2154,19 @@ class ProductDetailsDialog(QtWidgets.QDialog):
                 f_item = QtWidgets.QTreeWidgetItem(files_node)
                 rel = os.path.relpath(fp, drive_c) if not os.path.relpath(fp, drive_c).startswith("..") else fp
                 norm = fp.replace("\\", "/").lower()
-                if ".vst3" in norm:
+                if ".vst3"in norm:
                     cat = "Binario VST3"
                     f_item.setIcon(0, get_system_icon("audio-card", "🎹"))
-                elif ".dll" in norm:
+                elif ".dll"in norm:
                     cat = "Binario VST2"
                     f_item.setIcon(0, get_system_icon("application-x-executable", "⚙️"))
-                elif ".clap" in norm:
+                elif ".clap"in norm:
                     cat = "Binario CLAP"
                     f_item.setIcon(0, get_system_icon("audio-card", "🎹"))
-                elif "/documents/" in norm or "/documentos/" in norm:
+                elif "/documents/"in norm or "/documentos/"in norm:
                     cat = "Presets / Librería"
                     f_item.setIcon(0, get_system_icon("document-open", "📚"))
-                elif "/appdata/" in norm:
+                elif "/appdata/"in norm:
                     cat = "Config / Licencia"
                     f_item.setIcon(0, get_system_icon("preferences-system", "⚙️"))
                 else:
@@ -2348,7 +2371,7 @@ class ProductDetailsDialog(QtWidgets.QDialog):
                 else:
                     texts.append(it.text(0))
             QtWidgets.QApplication.clipboard().setText("\n".join(texts))
-            QtWidgets.QMessageBox.information(self, "Copiado", f"Copiado al portapapeles:\n" + "\n".join(texts[:10]) + (f"\n... y {len(texts)-10} más" if len(texts) > 10 else ""))
+            QtWidgets.QMessageBox.information(self, "Copiado", f"Copiado al portapapeles:\n" + "\n".join(texts[:10]) + (f"\n... y {len(texts)-10} más"if len(texts) >10 else ""))
         btn_copy_hist_item.clicked.connect(copy_selected_hist_text)
 
         hist_actions.addWidget(btn_open_hist_folder)
@@ -2390,7 +2413,7 @@ class ProductDetailsDialog(QtWidgets.QDialog):
         header_card = QtWidgets.QFrame()
         header_card.setObjectName("HeaderFrame")
         h_layout = QtWidgets.QHBoxLayout(header_card)
-        h_layout.setContentsMargins(14, 12, 14, 12)
+        h_layout.setContentsMargins(16, 12, 16, 12)
 
         v_title = QtWidgets.QVBoxLayout()
         pkg_name = os.path.basename(self.vstpack_path)
@@ -2422,11 +2445,11 @@ class ProductDetailsDialog(QtWidgets.QDialog):
         # Tab 1: Files
         tab_files = QtWidgets.QWidget()
         tf_layout = QtWidgets.QVBoxLayout(tab_files)
-        tf_layout.setContentsMargins(6, 8, 6, 6)
+        tf_layout.setContentsMargins(8, 8, 8, 8)
 
         search_h = QtWidgets.QHBoxLayout()
         txt_search = QtWidgets.QLineEdit()
-        txt_search.setPlaceholderText("🔍 Filtrar archivos o presets dentro del paquete...")
+        txt_search.setPlaceholderText("Filtrar archivos o presets dentro del paquete...")
         txt_search.setClearButtonEnabled(True)
         search_h.addWidget(txt_search)
         tf_layout.addLayout(search_h)
@@ -2464,7 +2487,7 @@ class ProductDetailsDialog(QtWidgets.QDialog):
         # Tab 2: Registry
         tab_reg = QtWidgets.QWidget()
         tr_layout = QtWidgets.QVBoxLayout(tab_reg)
-        tr_layout.setContentsMargins(6, 8, 6, 6)
+        tr_layout.setContentsMargins(8, 8, 8, 8)
 
         txt_reg = QtWidgets.QPlainTextEdit()
         txt_reg.setReadOnly(True)
@@ -2475,7 +2498,7 @@ class ProductDetailsDialog(QtWidgets.QDialog):
         # Tab 3: Manifest JSON
         tab_man = QtWidgets.QWidget()
         tm_layout = QtWidgets.QVBoxLayout(tab_man)
-        tm_layout.setContentsMargins(6, 8, 6, 6)
+        tm_layout.setContentsMargins(8, 8, 8, 8)
 
         txt_man = QtWidgets.QPlainTextEdit()
         txt_man.setReadOnly(True)
@@ -2522,8 +2545,8 @@ class ManualCaptureReviewDialog(QtWidgets.QDialog):
 
     def setup_ui(self):
         layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(14, 14, 14, 14)
-        layout.setSpacing(10)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(8)
 
         num_files = len(self.diff.get("new_files", []))
         num_regs = len(self.diff.get("new_reg_lines", []))
@@ -2532,15 +2555,15 @@ class ManualCaptureReviewDialog(QtWidgets.QDialog):
         header_card = QtWidgets.QFrame()
         header_card.setObjectName("HeaderFrame")
         h_layout = QtWidgets.QHBoxLayout(header_card)
-        h_layout.setContentsMargins(14, 12, 14, 12)
+        h_layout.setContentsMargins(16, 12, 16, 12)
 
         v_title = QtWidgets.QVBoxLayout()
-        lbl_title = QtWidgets.QLabel("<h2>🔴 Revisión de Cambios Capturados</h2>")
+        lbl_title = QtWidgets.QLabel("<h2>Revisión de Cambios Capturados</h2>")
         lbl_title.setTextFormat(QtCore.Qt.TextFormat.RichText)
 
         meta_lbl = QtWidgets.QLabel(
-            f"Se atraparon <b>{num_files} archivo(s) nuevos/modificados</b> y <b>{num_regs} línea(s) de registro</b>.<br>"
-            "<b>Marca o desmarca</b> los elementos que deseas incluir en el ADN del plugin antes de guardar."
+            f"Se atraparon <b>{num_files} archivo(s) nuevos/modificados</b>y <b>{num_regs} línea(s) de registro</b>.<br>"
+            "<b>Marca o desmarca</b>los elementos que deseas incluir en el ADN del plugin antes de guardar."
         )
         meta_lbl.setTextFormat(QtCore.Qt.TextFormat.RichText)
         v_title.addWidget(lbl_title)
@@ -2556,17 +2579,17 @@ class ManualCaptureReviewDialog(QtWidgets.QDialog):
         # Tab 1: Files with Checkboxes
         tab_files = QtWidgets.QWidget()
         tf_layout = QtWidgets.QVBoxLayout(tab_files)
-        tf_layout.setContentsMargins(6, 8, 6, 6)
+        tf_layout.setContentsMargins(8, 8, 8, 8)
 
         # Search and batch selection bar
         sel_bar = QtWidgets.QHBoxLayout()
         txt_search = QtWidgets.QLineEdit()
-        txt_search.setPlaceholderText("🔍 Filtrar archivos capturados...")
+        txt_search.setPlaceholderText("Filtrar archivos capturados...")
         txt_search.setClearButtonEnabled(True)
 
-        btn_select_all = QtWidgets.QPushButton("☑️ Marcar Todos")
+        btn_select_all = QtWidgets.QPushButton("Marcar Todos")
         btn_deselect_all = QtWidgets.QPushButton("⬜ Desmarcar Todos")
-        btn_invert = QtWidgets.QPushButton("🔄 Invertir")
+        btn_invert = QtWidgets.QPushButton("Invertir")
 
         sel_bar.addWidget(txt_search)
         sel_bar.addWidget(btn_select_all)
@@ -2576,7 +2599,7 @@ class ManualCaptureReviewDialog(QtWidgets.QDialog):
 
         self.table_files = QtWidgets.QTableWidget()
         self.table_files.setColumnCount(3)
-        self.table_files.setHorizontalHeaderLabels(["[☑] Ruta del Archivo Capturado", "Ubicación / Tipo", "Tamaño"])
+        self.table_files.setHorizontalHeaderLabels(["[] Ruta del Archivo Capturado", "Ubicación / Tipo", "Tamaño"])
         self.table_files.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
         self.table_files.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
         self.table_files.horizontalHeader().setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
@@ -2586,13 +2609,13 @@ class ManualCaptureReviewDialog(QtWidgets.QDialog):
         self.table_files.setRowCount(len(raw_files))
         for r_idx, fp in enumerate(raw_files):
             norm = fp.replace("\\", "/").lower()
-            if "/documents/" in norm or "/documentos/" in norm:
+            if "/documents/"in norm or "/documentos/"in norm:
                 cat = "Presets / Librería (Documentos)"
-            elif "/appdata/" in norm:
+            elif "/appdata/"in norm:
                 cat = "Configuración / Licencia (AppData)"
-            elif "/program files/" in norm or "/common files/" in norm:
+            elif "/program files/"in norm or "/common files/"in norm:
                 cat = "Binario de Plugin / Soporte"
-            elif "/programdata/" in norm:
+            elif "/programdata/"in norm:
                 cat = "Datos Compartidos (ProgramData)"
             else:
                 cat = "Otro Archivo Modificado"
@@ -2686,16 +2709,16 @@ class ManualCaptureReviewDialog(QtWidgets.QDialog):
         # Tab 2: Registry with Checkboxes
         tab_reg = QtWidgets.QWidget()
         tr_layout = QtWidgets.QVBoxLayout(tab_reg)
-        tr_layout.setContentsMargins(6, 8, 6, 6)
+        tr_layout.setContentsMargins(8, 8, 8, 8)
 
         reg_sel_bar = QtWidgets.QHBoxLayout()
         txt_reg_search = QtWidgets.QLineEdit()
-        txt_reg_search.setPlaceholderText("🔍 Filtrar entradas de registro...")
+        txt_reg_search.setPlaceholderText("Filtrar entradas de registro...")
         txt_reg_search.setClearButtonEnabled(True)
 
-        btn_select_all_r = QtWidgets.QPushButton("☑️ Marcar Todos")
+        btn_select_all_r = QtWidgets.QPushButton("Marcar Todos")
         btn_deselect_all_r = QtWidgets.QPushButton("⬜ Desmarcar Todos")
-        btn_invert_r = QtWidgets.QPushButton("🔄 Invertir")
+        btn_invert_r = QtWidgets.QPushButton("Invertir")
 
         reg_sel_bar.addWidget(txt_reg_search)
         reg_sel_bar.addWidget(btn_select_all_r)
@@ -2705,7 +2728,7 @@ class ManualCaptureReviewDialog(QtWidgets.QDialog):
 
         self.table_reg = QtWidgets.QTableWidget()
         self.table_reg.setColumnCount(2)
-        self.table_reg.setHorizontalHeaderLabels(["[☑] Entrada de Registro Capturada", "Tipo"])
+        self.table_reg.setHorizontalHeaderLabels(["[] Entrada de Registro Capturada", "Tipo"])
         self.table_reg.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
         self.table_reg.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
         self.table_reg.setAlternatingRowColors(True)
@@ -2714,7 +2737,7 @@ class ManualCaptureReviewDialog(QtWidgets.QDialog):
         self.table_reg.setRowCount(len(raw_reg))
         for r_idx, r_line in enumerate(raw_reg):
             line_str = r_line.strip()
-            r_type = "Sección de Clave" if line_str.startswith("[") and line_str.endswith("]") else "Valor de Registro"
+            r_type = "Sección de Clave"if line_str.startswith("[") and line_str.endswith("]") else "Valor de Registro"
             it_r = QtWidgets.QTableWidgetItem(line_str)
             it_r.setFlags(QtCore.Qt.ItemFlag.ItemIsUserCheckable | QtCore.Qt.ItemFlag.ItemIsEnabled | QtCore.Qt.ItemFlag.ItemIsSelectable)
             it_r.setCheckState(QtCore.Qt.CheckState.Checked)
@@ -2784,7 +2807,7 @@ class ManualCaptureReviewDialog(QtWidgets.QDialog):
         assign_card = QtWidgets.QFrame()
         assign_card.setObjectName("CardFrame")
         a_layout = QtWidgets.QHBoxLayout(assign_card)
-        a_layout.setContentsMargins(12, 10, 12, 10)
+        a_layout.setContentsMargins(12, 8, 12, 8)
 
         lbl_assign = QtWidgets.QLabel("<b>Vincular cambios al plugin:</b>")
         self.cmb_target = QtWidgets.QComboBox()
@@ -2901,13 +2924,13 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
         self.setCentralWidget(central)
         main_layout = QtWidgets.QVBoxLayout(central)
         main_layout.setContentsMargins(12, 12, 12, 12)
-        main_layout.setSpacing(10)
+        main_layout.setSpacing(8)
 
         # Header: Info Bar
         info_group = QtWidgets.QFrame()
         info_group.setObjectName("HeaderFrame")
         info_layout = QtWidgets.QHBoxLayout(info_group)
-        info_layout.setContentsMargins(14, 10, 14, 10)
+        info_layout.setContentsMargins(16, 8, 16, 8)
 
         v_info = QtWidgets.QVBoxLayout()
         h_pref = QtWidgets.QHBoxLayout()
@@ -2962,7 +2985,7 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
     # ----------------------------------------------------
     def setup_dashboard_tab(self):
         layout = QtWidgets.QVBoxLayout(self.tab_dashboard)
-        layout.setContentsMargins(6, 10, 6, 6)
+        layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(8)
 
         # Prefix Chooser
@@ -3043,19 +3066,19 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
 
         # Bottom Actions Bar
         bottom_bar = QtWidgets.QHBoxLayout()
-        self.lbl_prod_count = QtWidgets.QLabel("0 plugins detectados.")
+        self.lbl_prod_count = QtWidgets.QLabel("0 plugins detectados")
 
-        self.btn_view_details = QtWidgets.QPushButton("🔍 Ver Archivos / Historial")
+        self.btn_view_details = QtWidgets.QPushButton("Ver Archivos / Historial")
         self.btn_view_details.setToolTip("Inspecciona todos los archivos, presets, carpetas en Documentos, registro y recibos del plugin seleccionado.")
         self.btn_view_details.setIcon(get_system_icon("document-properties", "🔍"))
         self.btn_view_details.clicked.connect(self.view_selected_product_details)
 
-        self.btn_install_pack = QtWidgets.QPushButton("📦 Instalar Pack (.vstpack)")
+        self.btn_install_pack = QtWidgets.QPushButton("Instalar Pack (.vstpack)")
         self.btn_install_pack.setToolTip("Seleccionar e instalar uno o varios paquetes .vstpack en el entorno actual.")
         self.btn_install_pack.setIcon(get_system_icon("archive-extract", "📦"))
         self.btn_install_pack.clicked.connect(self.install_pack_action)
 
-        self.btn_start_capture = QtWidgets.QPushButton("🔴 Capturar Cambios Manuales (Cracks/Licencias)")
+        self.btn_start_capture = QtWidgets.QPushButton("Capturar Cambios Manuales (Cracks/Licencias)")
         self.btn_start_capture.setToolTip("Inicia el rastreo para capturar licencias o parches manuales aplicados después de la instalación.")
         self.btn_start_capture.clicked.connect(self.start_manual_capture)
 
@@ -3087,7 +3110,7 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
     # ----------------------------------------------------
     def setup_install_tab(self):
         layout = QtWidgets.QVBoxLayout(self.tab_install)
-        layout.setContentsMargins(6, 10, 6, 6)
+        layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(8)
 
         # Drop Zone
@@ -3161,7 +3184,7 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
 
         # Bottom Bar
         bottom_layout = QtWidgets.QHBoxLayout()
-        self.lbl_status = QtWidgets.QLabel("Listo. Agrega plugins o instaladores a la cola.")
+        self.lbl_status = QtWidgets.QLabel("Listo: agrega plugins o instaladores a la cola")
 
         self.btn_start = QtWidgets.QPushButton("Instalar Todo en Ableton")
         self.btn_start.setIcon(get_system_icon("system-software-install", "🚀"))
@@ -3179,8 +3202,8 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
     # ----------------------------------------------------
     def setup_backup_tab(self):
         layout = QtWidgets.QVBoxLayout(self.tab_backup)
-        layout.setContentsMargins(14, 14, 14, 14)
-        layout.setSpacing(14)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(16)
 
         intro_frame = QtWidgets.QFrame()
         intro_frame.setObjectName("IntroFrame")
@@ -3189,8 +3212,8 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
         t_lbl = QtWidgets.QLabel("<b>Centro de Migración y Respaldo Multiplataforma (.vstpack)</b>")
         t_lbl.setObjectName("AccentHeading")
         d_lbl = QtWidgets.QLabel(
-            "Los paquetes <code>.vstpack</code> son 100% compatibles tanto con <b>Linux (Wine)</b> como con <b>Windows nativo</b>.<br>"
-            "Incluyen instaladores automáticos (<code>install_windows.bat</code> y <code>install_linux.sh</code>), restaurando plugins, presets y claves de registro en cualquier PC."
+            "Los paquetes <code>.vstpack</code>son compatibles tanto con <b>Linux (Wine)</b>como con <b>Windows nativo</b>.<br>"
+            "Incluyen instaladores automáticos (<code>install_windows.bat</code>y <code>install_linux.sh</code>), restaurando plugins, presets y claves de registro en cualquier PC."
         )
         d_lbl.setWordWrap(True)
         
@@ -3198,20 +3221,23 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
         intro_v.addWidget(d_lbl)
         layout.addWidget(intro_frame)
 
-        cards_h = QtWidgets.QHBoxLayout()
-        cards_h.setSpacing(14)
+        primary_cards_h = QtWidgets.QHBoxLayout()
+        primary_cards_h.setSpacing(16)
 
         # Card 1: Full Export
         card_export = QtWidgets.QFrame()
         card_export.setObjectName("CardFrame")
         exp_v = QtWidgets.QVBoxLayout(card_export)
-        
-        exp_title = QtWidgets.QLabel("<b>1. Crear Respaldo Completo</b>")
+        exp_v.setContentsMargins(20, 20, 20, 20)
+        exp_v.setSpacing(12)
+
+        exp_title = QtWidgets.QLabel("<b>Crear respaldo completo</b>")
         exp_desc = QtWidgets.QLabel("Exporta todos los plugins instalados, librerías, configuraciones y registros en un archivo <code>.vstpack</code> compatible con Windows y Linux.")
         exp_desc.setWordWrap(True)
-        
-        btn_full_export = QtWidgets.QPushButton("Exportar Todo el Stack (.vstpack)")
-        btn_full_export.setIcon(get_system_icon("document-save", "📦"))
+
+        btn_full_export = QtWidgets.QPushButton("Exportar todo el stack (.vstpack)")
+        btn_full_export.setObjectName("PrimaryActionButton")
+        btn_full_export.setIcon(get_system_icon("document-save", ""))
         btn_full_export.setFixedHeight(36)
         btn_full_export.clicked.connect(self.export_all_products)
 
@@ -3219,19 +3245,21 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
         exp_v.addWidget(exp_desc)
         exp_v.addStretch()
         exp_v.addWidget(btn_full_export)
-        cards_h.addWidget(card_export)
+        primary_cards_h.addWidget(card_export)
 
         # Card 2: Restore
         card_import = QtWidgets.QFrame()
         card_import.setObjectName("CardFrame")
         imp_v = QtWidgets.QVBoxLayout(card_import)
+        imp_v.setContentsMargins(20, 20, 20, 20)
+        imp_v.setSpacing(12)
 
-        imp_title = QtWidgets.QLabel("<b>2. Restaurar Respaldo</b>")
-        imp_desc = QtWidgets.QLabel("Carga un archivo <code>.vstpack</code> generado en Linux o Windows. Restaurará automáticamente los archivos y fusionará el registro.")
+        imp_title = QtWidgets.QLabel("<b>Restaurar respaldo</b>")
+        imp_desc = QtWidgets.QLabel("Carga un archivo <code>.vstpack</code> generado en Linux o Windows para restaurar archivos y fusionar el registro.")
         imp_desc.setWordWrap(True)
 
-        btn_restore = QtWidgets.QPushButton("Restaurar Paquete .vstpack")
-        btn_restore.setIcon(get_system_icon("archive-extract", "📥"))
+        btn_restore = QtWidgets.QPushButton("Restaurar paquete .vstpack")
+        btn_restore.setIcon(get_system_icon("archive-extract", ""))
         btn_restore.setFixedHeight(36)
         btn_restore.clicked.connect(self.import_backup_package)
 
@@ -3239,29 +3267,33 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
         imp_v.addWidget(imp_desc)
         imp_v.addStretch()
         imp_v.addWidget(btn_restore)
-        cards_h.addWidget(card_import)
+        primary_cards_h.addWidget(card_import)
 
-        # Card 3: Inspect
+        layout.addLayout(primary_cards_h)
+
+        # Card 3: Inspect (compact utility row)
         card_inspect = QtWidgets.QFrame()
         card_inspect.setObjectName("CardFrame")
-        ins_v = QtWidgets.QVBoxLayout(card_inspect)
+        ins_h = QtWidgets.QHBoxLayout(card_inspect)
+        ins_h.setContentsMargins(16, 16, 16, 16)
+        ins_h.setSpacing(16)
 
-        ins_title = QtWidgets.QLabel("<b>3. Inspeccionar Paquete</b>")
-        ins_desc = QtWidgets.QLabel("Examina el contenido interno de cualquier <code>.vstpack</code>: consulta su manifiesto, binarios, presets y claves de registro sin instalarlo.")
+        ins_text_v = QtWidgets.QVBoxLayout()
+        ins_text_v.setSpacing(4)
+        ins_title = QtWidgets.QLabel("<b>Inspeccionar paquete</b>")
+        ins_desc = QtWidgets.QLabel("Examina el manifiesto, binarios, presets y claves de registro de cualquier <code>.vstpack</code> sin instalarlo.")
         ins_desc.setWordWrap(True)
+        ins_text_v.addWidget(ins_title)
+        ins_text_v.addWidget(ins_desc)
 
-        btn_inspect = QtWidgets.QPushButton("Inspeccionar Archivo .vstpack")
-        btn_inspect.setIcon(get_system_icon("document-properties", "🔍"))
-        btn_inspect.setFixedHeight(36)
+        btn_inspect = QtWidgets.QPushButton("Inspeccionar archivo .vstpack")
+        btn_inspect.setIcon(get_system_icon("document-properties", ""))
+        btn_inspect.setFixedHeight(32)
         btn_inspect.clicked.connect(self.inspect_vstpack_file_action)
 
-        ins_v.addWidget(ins_title)
-        ins_v.addWidget(ins_desc)
-        ins_v.addStretch()
-        ins_v.addWidget(btn_inspect)
-        cards_h.addWidget(card_inspect)
-
-        layout.addLayout(cards_h)
+        ins_h.addLayout(ins_text_v, 1)
+        ins_h.addWidget(btn_inspect)
+        layout.addWidget(card_inspect)
 
         self.export_status_lbl = QtWidgets.QLabel("")
         self.export_status_lbl.setObjectName("AccentLabel")
@@ -3345,7 +3377,7 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
         
         self.btn_start_capture.setVisible(False)
         self.btn_stop_capture.setVisible(True)
-        self.lbl_prod_count.setText("🔴 ESCUCHANDO... Aplica tus cambios (Cracks/Licencias) y presiona Finalizar.")
+        self.lbl_prod_count.setText("ESCUCHANDO... Aplica tus cambios (Cracks/Licencias) y presiona Finalizar.")
         self.lbl_prod_count.setStyleSheet("color: #ef4444; font-weight: bold;")
 
     def stop_manual_capture(self):
@@ -3354,7 +3386,7 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
             self.btn_stop_capture.setVisible(False)
             self.lbl_prod_count.setText("No hay captura en curso.")
             self.lbl_prod_count.setStyleSheet("")
-            QtWidgets.QMessageBox.warning(self, "Sin Captura Activa", "No se encontró una captura iniciada. Presiona '🔴 Capturar Cambios Manuales' antes de finalizar.")
+            QtWidgets.QMessageBox.warning(self, "Sin Captura Activa", "No se encontró una captura iniciada. Presiona 'Capturar Cambios Manuales'antes de finalizar.")
             return
 
         self.lbl_prod_count.setText("Analizando diferencias... Por favor espera.")
@@ -3431,12 +3463,24 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
         return os.path.join(self.wine_prefix, "drive_c")
 
     def refresh_installed_ecosystem(self):
-        vst3_dir = os.path.join(self.get_drive_c(), "Program Files", "Common Files", "VST3")
-        vst2_dir = os.path.join(self.get_drive_c(), "Program Files", "VSTPlugins")
-        clap_dir = os.path.join(self.get_drive_c(), "Program Files", "Common Files", "CLAP")
+        drive_c = self.get_drive_c()
+        vst3_dirs = [
+            os.path.join(drive_c, "Program Files", "Common Files", "VST3"),
+            os.path.join(drive_c, "Program Files (x86)", "Common Files", "VST3"),
+        ]
+        vst2_dirs = [
+            os.path.join(drive_c, "Program Files", "VSTPlugins"),
+            os.path.join(drive_c, "Program Files", "Steinberg", "VSTPlugins"),
+            os.path.join(drive_c, "Program Files (x86)", "VSTPlugins"),
+            os.path.join(drive_c, "Program Files (x86)", "Steinberg", "VSTPlugins"),
+        ]
+        clap_dirs = [
+            os.path.join(drive_c, "Program Files", "Common Files", "CLAP"),
+            os.path.join(drive_c, "Program Files (x86)", "Common Files", "CLAP"),
+        ]
 
         standalone_map = {}
-        prog_files = os.path.join(self.get_drive_c(), "Program Files")
+        prog_files = os.path.join(drive_c, "Program Files")
         
         if os.path.exists(prog_files):
             for root, _, files in os.walk(prog_files):
@@ -3445,28 +3489,55 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
                         standalone_map[f.lower().replace(".exe", "")] = os.path.join(root, f)
 
         raw_items = []
-        if os.path.exists(vst3_dir):
-            for it in os.listdir(vst3_dir):
-                full = os.path.join(vst3_dir, it)
-                if it.lower().endswith(".vst3") or os.path.isdir(full):
-                    raw_items.append({"path": full, "fmt": "VST3", "file": it})
+        seen_paths = set()
 
-        if os.path.exists(vst2_dir):
-            for it in os.listdir(vst2_dir):
-                full = os.path.join(vst2_dir, it)
-                if it.lower().endswith(".dll"):
-                    raw_items.append({"path": full, "fmt": "VST2", "file": it})
+        def _add_raw(path, fmt, filename, base_dir):
+            norm = os.path.normpath(path).lower()
+            if norm in seen_paths:
+                return
+            seen_paths.add(norm)
+            rel_parts = os.path.relpath(path, base_dir).split(os.sep)
+            folder_vendor = rel_parts[0] if len(rel_parts) > 1 else None
+            raw_items.append({"path": path, "fmt": fmt, "file": filename, "folder_vendor": folder_vendor})
 
-        if os.path.exists(clap_dir):
-            for it in os.listdir(clap_dir):
-                full = os.path.join(clap_dir, it)
-                if it.lower().endswith(".clap") or os.path.isdir(full):
-                    raw_items.append({"path": full, "fmt": "CLAP", "file": it})
+        for v3_dir in vst3_dirs:
+            if not os.path.exists(v3_dir):
+                continue
+            for root, dirs, files in os.walk(v3_dir):
+                for d in list(dirs):
+                    if d.lower().endswith(".vst3"):
+                        _add_raw(os.path.join(root, d), "VST3", d, v3_dir)
+                        dirs.remove(d)
+                for f in files:
+                    if f.lower().endswith(".vst3"):
+                        _add_raw(os.path.join(root, f), "VST3", f, v3_dir)
+
+        for v2_dir in vst2_dirs:
+            if not os.path.exists(v2_dir):
+                continue
+            for root, _, files in os.walk(v2_dir):
+                for f in files:
+                    if f.lower().endswith(".dll"):
+                        _add_raw(os.path.join(root, f), "VST2", f, v2_dir)
+
+        for c_dir in clap_dirs:
+            if not os.path.exists(c_dir):
+                continue
+            for root, dirs, files in os.walk(c_dir):
+                for d in list(dirs):
+                    if d.lower().endswith(".clap"):
+                        _add_raw(os.path.join(root, d), "CLAP", d, c_dir)
+                        dirs.remove(d)
+                for f in files:
+                    if f.lower().endswith(".clap"):
+                        _add_raw(os.path.join(root, f), "CLAP", f, c_dir)
 
         products = {}
         for item in raw_items:
             meta = get_pe_metadata(item["path"])
-            base_name = meta["product"] if meta["product"] and meta["product"] != "-" else os.path.splitext(item["file"])[0]
+            if meta["vendor"] == "Desconocido" and item.get("folder_vendor"):
+                meta["vendor"] = item["folder_vendor"]
+            base_name = meta["product"] if meta["product"] and meta["product"] != "-"else os.path.splitext(item["file"])[0]
             
             group_key = re.sub(r"(_x64|_x86|2|FX|\.vst3|\.dll)$", "", base_name, flags=re.IGNORECASE).strip()
             if not group_key:
@@ -3474,7 +3545,7 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
 
             if group_key not in products:
                 products[group_key] = {
-                    "name": base_name if "2" in base_name else group_key,
+                    "name": base_name if "2"in base_name else group_key,
                     "vendor": meta["vendor"],
                     "version": meta["version"],
                     "formats": set(),
@@ -3486,9 +3557,9 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
             p = products[group_key]
             p["formats"].add(item["fmt"])
             p["files"].append(item["path"])
-            if meta["vendor"] != "Desconocido" and p["vendor"] == "Desconocido":
+            if meta["vendor"] != "Desconocido"and p["vendor"] == "Desconocido":
                 p["vendor"] = meta["vendor"]
-            if meta["version"] != "-" and p["version"] == "-":
+            if meta["version"] != "-"and p["version"] == "-":
                 p["version"] = meta["version"]
 
             try:
@@ -3537,7 +3608,7 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
             vendor_item = QtWidgets.QTableWidgetItem(p["vendor"])
             vendor_item.setForeground(accent_color)
 
-            fmt_str = "  ".join([f"[{f}]" for f in p["formats"]])
+            fmt_str = "  ".join([f"[{f}]"for f in p["formats"]])
             fmt_item = QtWidgets.QTableWidgetItem(fmt_str)
             fmt_item.setFont(QtGui.QFont(self.font().family(), 9, QtGui.QFont.Weight.Bold))
 
@@ -3546,20 +3617,20 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
             tf_cnt = p.get("total_files_count", len(p.get("files", [])))
 
             if tracked:
-                track_text = f"✓ Rastreado ({rc_cnt} ADN)" if rc_cnt else "✓ Rastreado (Listo)"
+                track_text = f"✓ Rastreado ({rc_cnt} ADN)"if rc_cnt else "✓ Rastreado (Listo)"
                 track_item = QtWidgets.QTableWidgetItem(track_text)
                 track_item.setForeground(QtGui.QColor("#16a34a"))
                 track_item.setFont(QtGui.QFont(self.font().family(), 9, QtGui.QFont.Weight.Bold))
                 track_item.setToolTip(f"Instalación registrada por Instrumentarium.\n• {rc_cnt} sesión(es) de captura / recibo(s)\n• {tf_cnt:,} archivos asociados (binarios, presets, AppData)")
             else:
-                track_item = QtWidgets.QTableWidgetItem("⚠️ No Rastreado")
+                track_item = QtWidgets.QTableWidgetItem("No Rastreado")
                 track_item.setForeground(QtGui.QColor("#eab308"))
                 track_item.setToolTip("Plugin detectado sin historial de instalación. Para exportar a .vstpack, realiza una 'Captura Manual'.")
 
             if p["standalone"]:
                 standalone_widget = QtWidgets.QWidget()
                 s_layout = QtWidgets.QHBoxLayout(standalone_widget)
-                s_layout.setContentsMargins(2, 2, 2, 2)
+                s_layout.setContentsMargins(4, 4, 4, 4)
                 btn_launch = QtWidgets.QPushButton(f"▶ {os.path.basename(p['standalone'])}")
                 btn_launch.setIcon(get_system_icon("media-playback-start", "▶"))
                 btn_launch.clicked.connect(lambda _, exe=p["standalone"]: self.launch_standalone(exe))
@@ -3585,14 +3656,20 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
         self.lbl_prod_count.setText(f"{len(product_list)} plugin(s) detectados ({total_files_all:,} archivos registrados en el ecosistema).")
 
     def filter_products_table(self, query):
-        query = query.lower().strip()
-        if not query:
+        tokens = [t for t in query.lower().strip().split() if t]
+        if not tokens:
             self.render_products_table(self.installed_products)
             return
 
         filtered = []
         for p in self.installed_products:
-            if query in p["name"].lower() or query in p["vendor"].lower() or any(query in f.lower() for f in p["formats"]):
+            haystack = " ".join([
+                p.get("name", ""),
+                p.get("vendor", ""),
+                " ".join(p.get("formats", [])),
+                " ".join(os.path.basename(f) for f in p.get("files", [])),
+            ]).lower()
+            if all(t in haystack for t in tokens):
                 filtered.append(p)
         self.render_products_table(filtered)
 
@@ -3628,7 +3705,7 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.information(self, "Seleccionar", "Selecciona un producto de la lista para eliminar.")
             return
 
-        files_str = "\n".join([f" • {f}" for f in p["files"]])
+        files_str = "\n".join([f" • {f}"for f in p["files"]])
         confirm = QtWidgets.QMessageBox.question(
             self,
             "Confirmar Eliminación",
@@ -3707,11 +3784,11 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(
                 self,
                 "Plugin No Rastreado",
-                f"El plugin '<b>{p['name']}</b>' no fue instalado ni registrado a través de Instrumentarium.<br><br>"
+                f"El plugin '<b>{p['name']}</b>'no fue instalado ni registrado a través de Instrumentarium.<br><br>"
                 "Al no disponer del historial de instalación original (claves del Registro de Windows, licencias y archivos en AppData), "
-                "<b>no se permite su exportación a <code>.vstpack</code></b> para evitar respaldos incompletos o defectuosos.<br><br>"
+                "<b>no se permite su exportación a <code>.vstpack</code></b>para evitar respaldos incompletos o defectuosos.<br><br>"
                 "<b>¿Cómo habilitar su exportación?</b><br>"
-                "• Pulsa el botón <b>'🔴 Capturar Cambios Manuales'</b> para registrar sus datos y licencias activas.<br>"
+                "• Pulsa el botón <b>'Capturar Cambios Manuales'</b>para registrar sus datos y licencias activas.<br>"
                 "• O reinstala el plugin utilizando Instrumentarium."
             )
             return
@@ -3742,7 +3819,7 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
                 "Sin Plugins Rastreados",
                 "Ninguno de los plugins detectados fue instalado ni registrado con Instrumentarium.<br><br>"
                 "Para poder exportar respaldos completos con registro y licencias, instala tus plugins mediante Instrumentarium "
-                "o utiliza el botón <b>'🔴 Capturar Cambios Manuales'</b> en la pestaña principal."
+                "o utiliza el botón <b>'Capturar Cambios Manuales'</b>en la pestaña principal."
             )
             return
 
@@ -3751,14 +3828,14 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
         msg_box.setWindowTitle("Modo de Respaldo - Instrumentarium")
 
         warn_text = ""
-        if untracked_count > 0:
-            warn_text = f"<br><br><small style='color: #f59e0b;'>⚠️ Nota: Se detectaron {untracked_count} plugin(s) sin historial que serán omitidos por seguridad.</small>"
+        if untracked_count >0:
+            warn_text = f"<br><br><small style='color: #f59e0b;'>Nota: Se detectaron {untracked_count} plugin(s) sin historial que serán omitidos por seguridad.</small>"
 
         msg_box.setText(
             f"<h3>Elige el formato de la Copia de Seguridad</h3>"
             f"Se exportarán <b>{len(tracked_products)} plugin(s) rastreados</b>.{warn_text}<br><br>"
             "<b>1. Carpeta con Paquetes Individuales (Por Defecto / Recomendado):</b><br>"
-            "Crea una carpeta fechada que contiene un archivo <code>.vstpack</code> independiente para cada plugin.<br><br>"
+            "Crea una carpeta fechada que contiene un archivo <code>.vstpack</code>independiente para cada plugin.<br><br>"
             "<b>2. Archivo Monolítico Único:</b><br>"
             "Empaqueta todo el stack completo en un único archivo consolidado."
         )
@@ -3803,7 +3880,7 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
 
         # Prevent concurrent exports
         for btn in self.tab_dashboard.findChildren(QtWidgets.QPushButton) + self.tab_backup.findChildren(QtWidgets.QPushButton):
-            if "Exportar" in btn.text():
+            if "Exportar"in btn.text():
                 btn.setEnabled(False)
 
         self.export_worker = ExportWorker(target_path, products_to_export, self.wine_prefix, self.wine_root, mode=mode, is_windows=self.is_windows)
@@ -3813,7 +3890,7 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
 
     def on_export_finished(self, success, result):
         for btn in self.tab_dashboard.findChildren(QtWidgets.QPushButton) + self.tab_backup.findChildren(QtWidgets.QPushButton):
-            if "Exportar" in btn.text():
+            if "Exportar"in btn.text():
                 btn.setEnabled(True)
 
         if success:
@@ -4022,15 +4099,15 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
                 except Exception:
                     pass
 
-        size_str = format_file_size(total_size_bytes) if total_size_bytes > 0 else "-"
+        size_str = format_file_size(total_size_bytes) if total_size_bytes >0 else "-"
 
         item_name = QtWidgets.QTableWidgetItem(prod_name)
-        item_name.setFont(QtGui.QFont("Segoe UI", 9, QtGui.QFont.Weight.Bold))
-        if "VSTPack" in formats:
+        item_name.setFont(QtGui.QFont(self.font().family(), 9, QtGui.QFont.Weight.Bold))
+        if "VSTPack"in formats:
             item_name.setIcon(get_system_icon("package-x-generic", "📦"))
-        elif "VST3" in formats:
+        elif "VST3"in formats:
             item_name.setIcon(get_system_icon("audio-x-generic", "🎵"))
-        elif "EXE" in formats:
+        elif "EXE"in formats:
             item_name.setIcon(get_system_icon("application-x-executable", "⚙️"))
         else:
             item_name.setIcon(get_system_icon("application-x-sharedlib", "🧩"))
@@ -4113,14 +4190,14 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
         self.btn_add_files.setEnabled(True)
         self.btn_add_folder.setEnabled(True)
         self.btn_clear.setEnabled(True)
-        self.lbl_status.setText("✓ Todos los plugins han sido procesados.")
+        self.lbl_status.setText("✓ Todos los plugins procesados")
         self.refresh_installed_ecosystem()
         QtWidgets.QMessageBox.information(
             self,
             "Instalación Completa",
             "La instalación por lotes ha finalizado con éxito.\n\n"
             "Consejo para Ableton Live:\n"
-            "Abre Ableton Live > Preferencias > Plug-ins y mantén presionada la tecla 'Alt' (Option) al hacer clic en 'Rescan' para forzar un re-escaneo completo."
+            "Abre Ableton Live >Preferencias >Plug-ins y mantén presionada la tecla 'Alt' (Option) al hacer clic en 'Rescan'para forzar un re-escaneo completo."
         )
 
     def on_tab_changed(self, index):
@@ -4157,23 +4234,23 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
             "<h3>Cómo hacer que Ableton Live detecte tus plugins:</h3>"
             "<ol>"
             "<li>Abre Ableton Live.</li>"
-            "<li>Ve a <b>Options / Settings > Preferences > Plug-ins</b>.</li>"
+            "<li>Ve a <b>Options / Settings >Preferences >Plug-ins</b>.</li>"
             "<li>Asegúrate de que estén activadas las opciones:"
             "<ul>"
             "<li><b>Use VST2 Plug-in System Folders</b>: ON</li>"
             "<li><b>Use VST3 Plug-in System Folders</b>: ON</li>"
             "<li><b>Use VST2 Plug-in Custom Folder</b>: ON (apuntando a <code>C:\\Program Files\\VSTPlugins</code>)</li>"
             "</ul></li>"
-            "<li><b>TRUCO PARA FORZAR RE-ESCANEO:</b> Mantén presionada la tecla <b>Alt</b> (u <i>Option</i>) en tu teclado y haz clic en el botón <b>Rescan</b>. Esto forzará a Live a re-evaluar todos los plugins nuevos o modificados.</li>"
+            "<li><b>TRUCO PARA FORZAR RE-ESCANEO:</b>Mantén presionada la tecla <b>Alt</b> (u <i>Option</i>) en tu teclado y haz clic en el botón <b>Rescan</b>. Esto forzará a Live a re-evaluar todos los plugins nuevos o modificados.</li>"
             "</ol>"
         )
         QtWidgets.QMessageBox.information(self, "Guía de Detección de Plugins", msg)
 
     def apply_kde_native_theme(self):
         available_styles = QtWidgets.QStyleFactory.keys()
-        if "Breeze" in available_styles:
+        if "Breeze"in available_styles:
             QtWidgets.QApplication.setStyle("Breeze")
-        elif "Fusion" in available_styles:
+        elif "Fusion"in available_styles:
             QtWidgets.QApplication.setStyle("Fusion")
 
         pal = self.palette()
@@ -4184,10 +4261,13 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
         mid_color = pal.mid().color().name()
 
         is_dark = pal.window().color().lightness() < 128
-        border_color = "#334155" if is_dark else "#cbd5e1"
-        card_bg = "#161b22" if is_dark else "#f1f5f9"
-        header_bg = "#0f172a" if is_dark else "#e2e8f0"
-        drop_bg = "#1e293b" if is_dark else "#f8fafc"
+        border_color = "rgba(237, 237, 237, 0.08)" if is_dark else "rgba(23, 23, 23, 0.08)"
+        card_bg = "#19191b" if is_dark else "#ffffff"
+        header_bg = "#0f0f10" if is_dark else "#f4f4f5"
+        drop_bg = "#232325" if is_dark else "#f4f4f5"
+        primary_fg = "#ededed" if is_dark else "#171717"
+        secondary_fg = "#a1a1a6" if is_dark else "#525252"
+        muted_fg = "#85858b" if is_dark else "#737373"
 
         self.setStyleSheet(f"""
             QFrame#HeaderFrame {{
@@ -4209,23 +4289,35 @@ class VSTInstallerApp(QtWidgets.QMainWindow):
                 border-color: {accent};
             }}
             QLabel#AccentLabel {{
-                color: {accent};
+                color: {primary_fg};
                 font-family: monospace;
-                font-weight: bold;
+                font-weight: 500;
             }}
             QLabel#SecondaryAccentLabel {{
-                color: {accent};
+                color: {secondary_fg};
                 font-family: monospace;
             }}
             QLabel#AccentHeading {{
-                color: {accent};
+                color: {primary_fg};
                 font-size: 15px;
+                font-weight: 500;
+            }}
+            QLabel#MutedLabel {{
+                color: {muted_fg};
+            }}
+            QPushButton#PrimaryActionButton {{
+                background-color: {accent};
+                color: #ffffff;
+                border: none;
+                border-radius: 6px;
+                padding: 8px 16px;
+                font-weight: 500;
             }}
             QPlainTextEdit {{
                 background-color: {base_bg};
                 color: {text_fg};
                 border: 1px solid {border_color};
-                border-radius: 4px;
+                border-radius: 6px;
                 font-family: monospace;
             }}
         """)
@@ -4239,7 +4331,7 @@ def main():
     app.setOrganizationName("AbletonLinux")
     
     window = VSTInstallerApp()
-    if len(sys.argv) > 1:
+    if len(sys.argv) >1:
         window.add_files(sys.argv[1:])
     window.show()
     sys.exit(app.exec())

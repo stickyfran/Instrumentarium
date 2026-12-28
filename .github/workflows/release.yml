@@ -1,0 +1,72 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux GUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev pkg-config
+      - name: Run tests
+        working-directory: instrumentarium-rs
+        run: cargo test
+      - name: Build release binaries
+        working-directory: instrumentarium-rs
+        run: cargo build --release --bins
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: instrumentarium-linux-x64
+          path: |
+            instrumentarium-rs/target/release/instrumentarium-rs
+            instrumentarium-rs/target/release/instrumentarium-mcp
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+      - name: Build release binaries (Windows)
+        working-directory: instrumentarium-rs
+        run: cargo build --release --bins
+      - name: Build Inno Setup installer
+        working-directory: instrumentarium-rs
+        run: iscc windows\installer.iss
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: instrumentarium-windows-x64
+          path: |
+            instrumentarium-rs/target/release/instrumentarium-rs.exe
+            instrumentarium-rs/target/release/instrumentarium-mcp.exe
+            instrumentarium-rs/windows/Output/Instrumentarium-Setup.exe
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/instrumentarium-linux-x64/*
+            artifacts/instrumentarium-windows-x64/*

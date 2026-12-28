@@ -2,14 +2,23 @@
 
 # Instrumentarium - Launcher
 
-# Locate the Python script relative to this wrapper
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-GUI_SCRIPT="$SCRIPT_DIR/instrumentarium.py"
+RUST_BIN="$SCRIPT_DIR/instrumentarium-rs/target/release/instrumentarium-rs"
+LEGACY_SCRIPT="$SCRIPT_DIR/deprecated/instrumentarium.py"
 
-if [ ! -f "$GUI_SCRIPT" ]; then
-    echo "Error: Cannot find instrumentarium.py in $SCRIPT_DIR"
-    exit 1
+if [ -x "$RUST_BIN" ]; then
+    # winit/eframe 0.31 lacks native Wayland file drop; prefer XWayland when available for drag & drop.
+    if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${DISPLAY:-}" ] && [ -z "${WINIT_UNIX_BACKEND:-}" ]; then
+        export WINIT_UNIX_BACKEND=x11
+    fi
+    exec "$RUST_BIN" "$@"
 fi
 
-# Run the PyQt6 application
-exec python3 "$GUI_SCRIPT" "$@"
+if [ -f "$LEGACY_SCRIPT" ]; then
+    echo "Aviso: usando la versión legacy/deprecada en Python ($LEGACY_SCRIPT)." >&2
+    echo "Compila el binario nativo en Rust con: (cd instrumentarium-rs && cargo build --release)" >&2
+    exec python3 "$LEGACY_SCRIPT" "$@"
+fi
+
+echo "Error: no se encontró el binario de Rust ($RUST_BIN) ni el fallback legacy ($LEGACY_SCRIPT)." >&2
+exit 1
