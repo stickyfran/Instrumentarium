@@ -118,15 +118,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-      - name: List release assets
-        run: find artifacts -type f | sort
+      - name: Collect and list release assets
+        run: |
+          mkdir -p release-assets
+          find artifacts -type f -exec cp {} release-assets/ \;
+          ls -lh release-assets/
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           name: Instrumentarium ${{ github.ref_name }}
           generate_release_notes: true
-          files: |
-            artifacts/instrumentarium-linux-x64/*
-            artifacts/instrumentarium-linux-arm64/*
-            artifacts/instrumentarium-windows-x64/*
-            artifacts/instrumentarium-windows-arm64/*
+          files: release-assets/*

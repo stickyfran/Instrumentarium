@@ -1,7 +1,7 @@
 ; Instrumentarium Inno Setup Installer Script
 #define MyAppName "Instrumentarium"
 #ifndef MyAppVersion
-#define MyAppVersion "0.9.0"
+#define MyAppVersion "0.9.3"
 #endif
 #ifndef MyAppArch
 #define MyAppArch "x64"
