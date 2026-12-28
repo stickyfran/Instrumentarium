@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -692,22 +692,36 @@ fn download_release_asset(repo: &str, asset_name: &str, dest_dir: &Path) -> Resu
     })
 }
 
+fn upload_release_asset_with_retry(repo: &str, file_path: &Path) -> Result<(), String> {
+    let file_str = file_path.to_string_lossy().to_string();
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            let wait_secs = if attempt == 1 { 2 } else { 5 };
+            std::thread::sleep(std::time::Duration::from_secs(wait_secs));
+        }
+        match run_gh(&[
+            "release",
+            "upload",
+            VAULT_RELEASE_TAG,
+            &file_str,
+            "--repo",
+            repo,
+            "--clobber",
+        ]) {
+            Ok(_) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
 fn upload_catalog(repo: &str, tmp_dir: &Path, catalog: &mut GhCatalog) -> Result<(), String> {
     catalog.updated_at = unix_now();
     catalog.entries.sort_by_cached_key(|e| e.name.to_lowercase());
     let cat_path = tmp_dir.join(CATALOG_ASSET_NAME);
     atomic_write_json(&cat_path, catalog).map_err(|e| e.to_string())?;
-    let cat_str = cat_path.to_string_lossy().to_string();
-    run_gh(&[
-        "release",
-        "upload",
-        VAULT_RELEASE_TAG,
-        &cat_str,
-        "--repo",
-        repo,
-        "--clobber",
-    ])?;
-    Ok(())
+    upload_release_asset_with_retry(repo, &cat_path)
 }
 
 struct UploadUnit {
@@ -907,16 +921,7 @@ pub fn upload_products_to_repo<F: Fn(f32, &str)>(
                         repo
                     ),
                 );
-                let part_str = part_path.to_string_lossy().to_string();
-                if let Err(e) = run_gh(&[
-                    "release",
-                    "upload",
-                    VAULT_RELEASE_TAG,
-                    &part_str,
-                    "--repo",
-                    repo,
-                    "--clobber",
-                ]) {
+                if let Err(e) = upload_release_asset_with_retry(repo, part_path) {
                     unit_err = Some(e);
                     break;
                 }
@@ -950,6 +955,11 @@ pub fn upload_products_to_repo<F: Fn(f32, &str)>(
 
             let included_plugins: Vec<String> =
                 unit.products.iter().map(|p| p.name.clone()).collect();
+            let new_assets: HashSet<String> = if part_names.is_empty() {
+                std::iter::once(asset_name.clone()).collect()
+            } else {
+                part_names.iter().cloned().collect()
+            };
             let entry = GhCatalogEntry {
                 name: unit.display_name.clone(),
                 vendor: unit.vendor.clone(),
@@ -962,14 +972,38 @@ pub fn upload_products_to_repo<F: Fn(f32, &str)>(
                 is_bundle: unit.is_bundle,
                 included_plugins,
             };
+            let mut stale_assets: Vec<String> = Vec::new();
             if let Some(existing) = catalog
                 .entries
                 .iter_mut()
                 .find(|e| e.name.eq_ignore_ascii_case(&unit.display_name) || e.asset_name == asset_name)
             {
+                if existing.parts.is_empty() {
+                    if !new_assets.contains(&existing.asset_name) {
+                        stale_assets.push(existing.asset_name.clone());
+                    }
+                } else {
+                    for old_part in &existing.parts {
+                        if !new_assets.contains(old_part) {
+                            stale_assets.push(old_part.clone());
+                        }
+                    }
+                }
                 *existing = entry;
             } else {
                 catalog.entries.push(entry);
+            }
+            // Best-effort cleanup of stale remote assets (e.g. chunk count changed).
+            for stale in stale_assets {
+                let _ = run_gh(&[
+                    "release",
+                    "delete-asset",
+                    VAULT_RELEASE_TAG,
+                    &stale,
+                    "--repo",
+                    repo,
+                    "--yes",
+                ]);
             }
             uploaded += 1;
             // Persist catalog incrementally so progress is not lost if a later upload fails.

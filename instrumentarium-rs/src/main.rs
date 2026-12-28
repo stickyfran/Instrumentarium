@@ -105,10 +105,13 @@ struct InstrumentariumApp {
     gh_catalog_cache: std::collections::HashMap<String, Vec<(github::GhCatalogEntry, bool)>>,
     group_bundles_local: bool,
     expanded_bundles_local: std::collections::HashSet<String>,
+    collapsed_repos_local: std::collections::HashSet<String>,
     selected_products_multi: std::collections::HashSet<String>,
     logs_drawer_open: bool,
     logs_filter_level: u8, // 0 = Todos, 1 = Avisos, 2 = Errores
     toasts: Vec<(String, egui::Color32, std::time::Instant)>,
+    active_op_detail: String,
+    prefetched_sources: bool,
     is_admin: bool,
 }
 
@@ -195,10 +198,13 @@ impl InstrumentariumApp {
             gh_catalog_cache: std::collections::HashMap::new(),
             group_bundles_local: true,
             expanded_bundles_local: std::collections::HashSet::new(),
+            collapsed_repos_local: std::collections::HashSet::new(),
             selected_products_multi: std::collections::HashSet::new(),
             logs_drawer_open: false,
             logs_filter_level: 0,
             toasts: Vec::new(),
+            active_op_detail: String::new(),
+            prefetched_sources: false,
             is_admin: crate::tools::is_windows_admin(),
         };
         app.start_async_scan();
@@ -932,6 +938,48 @@ impl InstrumentariumApp {
         None
     }
 
+    fn gh_prefetch_all_sources(&mut self) {
+        if self.worker_active || self.config.sources.is_empty() {
+            return;
+        }
+        let repos = self.config.sources.clone();
+        let (tx, rx) = mpsc::channel();
+        self.worker_rx = Some(rx);
+        self.worker_active = true;
+        self.progress = Some(0.0);
+        self.status_text = format!("Sincronizando {} source(s)...", repos.len());
+        thread::spawn(move || {
+            let total = repos.len().max(1) as f32;
+            let mut synced = 0usize;
+            for (i, repo) in repos.into_iter().enumerate() {
+                let _ = tx.send(WorkerEvent::Log(format!(
+                    "[{}/{}] Consultando catálogo de {}...",
+                    i + 1,
+                    total as usize,
+                    repo
+                )));
+                match github::fetch_repo_catalog(&repo) {
+                    Ok(cat) => {
+                        let entries = cat.entries.into_iter().map(|e| (e, false)).collect();
+                        let _ = tx.send(WorkerEvent::GhCatalogReady { repo, entries });
+                        synced += 1;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(WorkerEvent::Log(format!(
+                            "Aviso: no se pudo leer {}: {}",
+                            repo, e
+                        )));
+                    }
+                }
+                let _ = tx.send(WorkerEvent::Progress((i + 1) as f32 / total));
+            }
+            let _ = tx.send(WorkerEvent::Finished(format!(
+                "✓ {} source(s) sincronizadas",
+                synced
+            )));
+        });
+    }
+
     fn gh_download_selected(&mut self, install_after: bool, keep_dir: Option<PathBuf>) {
         if self.worker_active {
             return;
@@ -1010,6 +1058,7 @@ impl InstrumentariumApp {
         for ev in events {
             match ev {
                 WorkerEvent::Log(line) => {
+                    self.active_op_detail = line.clone();
                     self.logs.push(line);
                     if self.logs.len() > 500 {
                         let drop_n = self.logs.len() - 500;
@@ -1097,8 +1146,12 @@ impl InstrumentariumApp {
                 }
                 WorkerEvent::GhCatalogReady { repo, entries } => {
                     self.gh_catalog_cache.insert(repo.clone(), entries.clone());
-                    self.gh_catalog_repo = repo.clone();
-                    self.gh_catalog_entries = entries;
+                    if self.active_source_view.as_deref() == Some(repo.as_str())
+                        || self.gh_catalog_repo == repo
+                    {
+                        self.gh_catalog_repo = repo.clone();
+                        self.gh_catalog_entries = entries;
+                    }
                     self.config.last_github_repo = Some(repo);
                     save_app_config(&self.config);
                 }
@@ -1114,6 +1167,7 @@ impl InstrumentariumApp {
                         self.push_toast(msg.clone(), color);
                     }
                     self.status_text = msg;
+                    self.active_op_detail.clear();
                     self.progress = None;
                     finished = true;
                 }
@@ -1122,6 +1176,10 @@ impl InstrumentariumApp {
         if finished {
             self.worker_rx = None;
             self.worker_active = false;
+            if !self.prefetched_sources && !self.config.sources.is_empty() {
+                self.prefetched_sources = true;
+                self.gh_prefetch_all_sources();
+            }
         }
     }
 }
@@ -1666,18 +1724,25 @@ impl eframe::App for InstrumentariumApp {
 
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let st_color = if self.status_text.to_lowercase().contains("error") {
-                    theme::DANGER
-                } else if self.status_text.starts_with('✓') {
-                    theme::SUCCESS
-                } else {
-                    theme::TEXT
-                };
-                ui.colored_label(st_color, &self.status_text);
-                if let Some(p) = self.progress {
-                    ui.add(egui::ProgressBar::new(p).desired_width(180.0).show_percentage());
-                }
                 if self.worker_active {
+                    ui.spinner();
+                    let p = self.progress.unwrap_or(0.0);
+                    ui.add(
+                        egui::ProgressBar::new(p)
+                            .desired_width(220.0)
+                            .show_percentage()
+                            .animate(true),
+                    );
+                    let detail = if !self.active_op_detail.is_empty() {
+                        self.active_op_detail.as_str()
+                    } else {
+                        self.status_text.as_str()
+                    };
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(detail).color(theme::ACCENT_SOFT))
+                            .truncate(),
+                    )
+                    .on_hover_text(detail);
                     let cancelling = self.cancel_flag.load(Ordering::SeqCst);
                     if ui
                         .add_enabled(
@@ -1688,6 +1753,15 @@ impl eframe::App for InstrumentariumApp {
                     {
                         self.cancel_flag.store(true, Ordering::SeqCst);
                     }
+                } else {
+                    let st_color = if self.status_text.to_lowercase().contains("error") {
+                        theme::DANGER
+                    } else if self.status_text.starts_with('✓') {
+                        theme::SUCCESS
+                    } else {
+                        theme::TEXT
+                    };
+                    ui.colored_label(st_color, &self.status_text);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let label = format!(
@@ -2591,13 +2665,18 @@ impl InstrumentariumApp {
 
     fn ui_local_installed_view(&mut self, ui: &mut egui::Ui) {
         // Filter & Source Filter & Group Bundles & Top Controls
-        let mut known_sources: Vec<String> = self
-            .products
-            .iter()
-            .filter_map(|p| p.source_repo.clone())
-            .collect();
+        let mut known_sources: Vec<String> = self.config.sources.clone();
+        for p in &self.products {
+            if let Some(sr) = &p.source_repo {
+                if !known_sources.iter().any(|s| s.eq_ignore_ascii_case(sr)) {
+                    known_sources.push(sr.clone());
+                }
+            }
+        }
         known_sources.sort();
         known_sources.dedup();
+
+        let mut reload_repo_req: Option<String> = None;
 
         ui.horizontal_wrapped(|ui| {
             ui.label("Filtrar:");
@@ -2621,6 +2700,35 @@ impl InstrumentariumApp {
                     }
                 });
             ui.checkbox(&mut self.group_bundles_local, "Agrupar bundles");
+            if !known_sources.is_empty() {
+                let any_expanded = known_sources
+                    .iter()
+                    .any(|s| !self.collapsed_repos_local.contains(s))
+                    || !self.collapsed_repos_local.contains("__local__");
+                if ui
+                    .button(if any_expanded {
+                        "▸ Colapsar repos"
+                    } else {
+                        "▾ Desplegar repos"
+                    })
+                    .clicked()
+                {
+                    if any_expanded {
+                        for s in &known_sources {
+                            self.collapsed_repos_local.insert(s.clone());
+                        }
+                        self.collapsed_repos_local.insert(String::from("__local__"));
+                    } else {
+                        self.collapsed_repos_local.clear();
+                    }
+                }
+                if ui
+                    .add_enabled(!self.worker_active, egui::Button::new("↻ Sync Sources"))
+                    .clicked()
+                {
+                    self.gh_prefetch_all_sources();
+                }
+            }
             if ui.button("Carpeta VST3").clicked() {
                 open_folder_in_fm(
                     &get_drive_c_path(&self.wine_prefix).join("Program Files/Common Files/VST3"),
@@ -2644,7 +2752,7 @@ impl InstrumentariumApp {
             .map(String::from)
             .collect();
 
-        // Collect visible indices once
+        // Collect visible local product indices
         let mut visible_indices: Vec<usize> = Vec::new();
         for (idx, p) in self.products.iter().enumerate() {
             let has_fmt = (self.filter_vst3 && p.formats.contains("VST3"))
@@ -2673,9 +2781,17 @@ impl InstrumentariumApp {
             visible_indices.push(idx);
         }
 
-        let visible_count = visible_indices.len();
-        // Build rows (optionally grouping suites with >= 2 visible plugins)
+        // Build rows folded by Repo/Source, then Local (Sin Source)
         enum TableRow {
+            RepoHeader {
+                key: String,
+                label: String,
+                is_source: bool,
+                installed_count: usize,
+                total_count: usize,
+                updates_count: usize,
+                collapsed: bool,
+            },
             BundleHeader {
                 key: String,
                 indices: Vec<usize>,
@@ -2686,47 +2802,180 @@ impl InstrumentariumApp {
                 idx: usize,
                 indented: bool,
             },
+            RemoteCatalogItem {
+                repo: String,
+                entry: github::GhCatalogEntry,
+                status: github::CatalogInstallStatus,
+                installed_idx: Option<usize>,
+            },
         }
         let mut rows: Vec<TableRow> = Vec::new();
-        if self.group_bundles_local && tokens.is_empty() {
-            let mut bundle_groups: std::collections::BTreeMap<String, Vec<usize>> =
-                std::collections::BTreeMap::new();
-            let mut standalone_rows: Vec<usize> = Vec::new();
+        let mut shown_product_indices: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+
+        // 1. Source / Repo sections
+        for repo in &known_sources {
+            if !self.source_filter_local.is_empty()
+                && self.source_filter_local != *repo
+            {
+                continue;
+            }
+            let repo_short = repo.split('/').next_back().unwrap_or(repo);
+            let collapsed = self.collapsed_repos_local.contains(repo);
+            let cached_entries: Vec<github::GhCatalogEntry> = self
+                .gh_catalog_cache
+                .get(repo)
+                .map(|v| v.iter().map(|(e, _)| e.clone()).collect())
+                .unwrap_or_default();
+
+            let mut sec_rows: Vec<TableRow> = Vec::new();
+            let mut installed_in_sec = 0usize;
+            let mut updates_in_sec = 0usize;
+            let mut matched_from_repo: std::collections::HashSet<usize> =
+                std::collections::HashSet::new();
+
+            for entry in cached_entries {
+                if !tokens.is_empty() {
+                    let hay = format!(
+                        "{} {} {}",
+                        entry.name,
+                        entry.vendor,
+                        entry.formats.join(" ")
+                    )
+                    .to_lowercase();
+                    if !tokens.iter().all(|t| hay.contains(t)) {
+                        continue;
+                    }
+                }
+                let status = github::catalog_entry_status(&entry, &self.products);
+                let target_match_lc = entry.name.to_lowercase();
+                let inst_idx = self.products.iter().position(|p| {
+                    let p_lc = p.name.to_lowercase();
+                    if !entry.included_plugins.is_empty() {
+                        entry.included_plugins.iter().any(|n| n.to_lowercase() == p_lc)
+                    } else {
+                        p_lc == target_match_lc
+                    }
+                });
+                if let Some(ii) = inst_idx {
+                    matched_from_repo.insert(ii);
+                    shown_product_indices.insert(ii);
+                }
+                if status != github::CatalogInstallStatus::Available {
+                    installed_in_sec += 1;
+                }
+                if status == github::CatalogInstallStatus::UpdateAvailable {
+                    updates_in_sec += 1;
+                }
+                sec_rows.push(TableRow::RemoteCatalogItem {
+                    repo: repo.clone(),
+                    entry,
+                    status,
+                    installed_idx: inst_idx,
+                });
+            }
+
+            // Include any locally installed products tagged with this repo not listed in catalog
             for &idx in &visible_indices {
-                if let Some(bname) = &self.products[idx].bundle_name {
-                    bundle_groups.entry(bname.clone()).or_default().push(idx);
-                } else {
-                    standalone_rows.push(idx);
+                if matched_from_repo.contains(&idx) {
+                    continue;
+                }
+                if self.products[idx]
+                    .source_repo
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(repo))
+                {
+                    shown_product_indices.insert(idx);
+                    installed_in_sec += 1;
+                    sec_rows.push(TableRow::Plugin { idx, indented: true });
                 }
             }
-            for (bname, group) in bundle_groups {
-                if group.len() >= 2 {
-                    let own_sum: u64 = group.iter().map(|&i| self.products[i].size_bytes).sum();
-                    let shared_sz = self.products[group[0]].bundle_size_bytes;
-                    let expanded = self.expanded_bundles_local.contains(&bname);
-                    rows.push(TableRow::BundleHeader {
-                        key: bname,
-                        total_size: own_sum.saturating_add(shared_sz),
-                        indices: group.clone(),
-                        expanded,
-                    });
-                    if expanded {
-                        for idx in group {
+
+            let total_in_sec = sec_rows.len();
+            if total_in_sec == 0 && !tokens.is_empty() {
+                continue;
+            }
+            rows.push(TableRow::RepoHeader {
+                key: repo.clone(),
+                label: repo_short.to_string(),
+                is_source: true,
+                installed_count: installed_in_sec,
+                total_count: total_in_sec,
+                updates_count: updates_in_sec,
+                collapsed,
+            });
+            if !collapsed {
+                rows.extend(sec_rows);
+            }
+        }
+
+        // 2. Local (Sin Source) section
+        if self.source_filter_local.is_empty() || self.source_filter_local == "__local__" {
+            let local_indices: Vec<usize> = visible_indices
+                .iter()
+                .copied()
+                .filter(|idx| {
+                    !shown_product_indices.contains(idx)
+                        && self.products[*idx].source_repo.is_none()
+                })
+                .collect();
+            if !local_indices.is_empty() {
+                let local_key = String::from("__local__");
+                let collapsed = self.collapsed_repos_local.contains(&local_key);
+                rows.push(TableRow::RepoHeader {
+                    key: local_key,
+                    label: String::from("Local (Sin Source)"),
+                    is_source: false,
+                    installed_count: local_indices.len(),
+                    total_count: local_indices.len(),
+                    updates_count: 0,
+                    collapsed,
+                });
+                if !collapsed {
+                    if self.group_bundles_local && tokens.is_empty() {
+                        let mut bundle_groups: std::collections::BTreeMap<String, Vec<usize>> =
+                            std::collections::BTreeMap::new();
+                        let mut standalone_rows: Vec<usize> = Vec::new();
+                        for idx in local_indices {
+                            if let Some(bname) = &self.products[idx].bundle_name {
+                                bundle_groups.entry(bname.clone()).or_default().push(idx);
+                            } else {
+                                standalone_rows.push(idx);
+                            }
+                        }
+                        for (bname, group) in bundle_groups {
+                            if group.len() >= 2 {
+                                let own_sum: u64 =
+                                    group.iter().map(|&i| self.products[i].size_bytes).sum();
+                                let shared_sz = self.products[group[0]].bundle_size_bytes;
+                                let expanded = self.expanded_bundles_local.contains(&bname);
+                                rows.push(TableRow::BundleHeader {
+                                    key: bname,
+                                    total_size: own_sum.saturating_add(shared_sz),
+                                    indices: group.clone(),
+                                    expanded,
+                                });
+                                if expanded {
+                                    for idx in group {
+                                        rows.push(TableRow::Plugin { idx, indented: true });
+                                    }
+                                }
+                            } else {
+                                standalone_rows.extend(group);
+                            }
+                        }
+                        for idx in standalone_rows {
+                            rows.push(TableRow::Plugin { idx, indented: true });
+                        }
+                    } else {
+                        for idx in local_indices {
                             rows.push(TableRow::Plugin { idx, indented: true });
                         }
                     }
-                } else {
-                    standalone_rows.extend(group);
                 }
             }
-            for idx in standalone_rows {
-                rows.push(TableRow::Plugin { idx, indented: false });
-            }
-        } else {
-            for idx in visible_indices {
-                rows.push(TableRow::Plugin { idx, indented: false });
-            }
         }
+        let visible_count = rows.len();
 
         let mut open_idx: Option<usize> = None;
         let mut delete_idx: Option<usize> = None;
@@ -2788,7 +3037,8 @@ impl InstrumentariumApp {
                                         }
                                     };
 
-                                    ui.strong("Sel");
+                                    ui.strong("Inst.")
+                                        .on_hover_text("Marcar para instalar / Desmarcar para desinstalar");
                                     header_btn(ui, "Producto / Plugin", SortColumn::Name);
                                     header_btn(ui, "Fabricante", SortColumn::Vendor);
                                     ui.horizontal(|ui| {
@@ -2820,6 +3070,201 @@ impl InstrumentariumApp {
 
                                     for row in rows {
                                         match row {
+                                            TableRow::RepoHeader {
+                                                key,
+                                                label,
+                                                is_source,
+                                                installed_count,
+                                                total_count,
+                                                updates_count,
+                                                collapsed,
+                                            } => {
+                                                if is_source {
+                                                    if ui
+                                                        .add_enabled(
+                                                            !self.worker_active,
+                                                            egui::Button::new("↻").small(),
+                                                        )
+                                                        .on_hover_text(format!("Recargar catálogo de {}", key))
+                                                        .clicked()
+                                                    {
+                                                        reload_repo_req = Some(key.clone());
+                                                    }
+                                                } else {
+                                                    ui.label("");
+                                                }
+                                                let arrow = if collapsed { "▸" } else { "▾" };
+                                                let header_text = if is_source {
+                                                    format!("{} {} ({}/{})", arrow, label, installed_count, total_count)
+                                                } else {
+                                                    format!("{} {} ({})", arrow, label, total_count)
+                                                };
+                                                if ui
+                                                    .selectable_label(
+                                                        false,
+                                                        egui::RichText::new(header_text)
+                                                            .strong()
+                                                            .color(if is_source {
+                                                                theme::ACCENT_SOFT
+                                                            } else {
+                                                                theme::TEXT
+                                                            }),
+                                                    )
+                                                    .on_hover_text(&key)
+                                                    .clicked()
+                                                {
+                                                    if collapsed {
+                                                        self.collapsed_repos_local.remove(&key);
+                                                    } else {
+                                                        self.collapsed_repos_local.insert(key);
+                                                    }
+                                                }
+                                                ui.label(
+                                                    egui::RichText::new(if is_source {
+                                                        "Repo / Source"
+                                                    } else {
+                                                        "Local"
+                                                    })
+                                                    .small()
+                                                    .weak(),
+                                                );
+                                                if updates_count > 0 {
+                                                    theme::badge(
+                                                        ui,
+                                                        &format!("↑ {} act.", updates_count),
+                                                        theme::WARNING,
+                                                    );
+                                                } else {
+                                                    theme::badge(
+                                                        ui,
+                                                        if is_source { "REPO" } else { "LOCAL" },
+                                                        if is_source {
+                                                            theme::ACCENT_SOFT
+                                                        } else {
+                                                            theme::MUTED
+                                                        },
+                                                    );
+                                                }
+                                                ui.label("-");
+                                                if is_source {
+                                                    ui.monospace(if total_count == 0 {
+                                                        "sin cache"
+                                                    } else {
+                                                        &label
+                                                    });
+                                                } else {
+                                                    ui.label("-");
+                                                }
+                                                ui.label("-");
+                                                ui.label("-");
+                                                ui.label("-");
+                                                ui.end_row();
+                                            }
+                                            TableRow::RemoteCatalogItem {
+                                                repo,
+                                                entry,
+                                                status,
+                                                installed_idx,
+                                            } => {
+                                                let is_inst = status
+                                                    != github::CatalogInstallStatus::Available;
+                                                let mut checked = is_inst;
+                                                let tip = if is_inst {
+                                                    "Desmarcar para desinstalar"
+                                                } else {
+                                                    "Marcar para descargar e instalar"
+                                                };
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.worker_active,
+                                                        egui::Checkbox::new(&mut checked, ""),
+                                                    )
+                                                    .on_hover_text(tip)
+                                                    .changed()
+                                                {
+                                                    if checked && !is_inst {
+                                                        update_from_source_req =
+                                                            Some((repo.clone(), entry.clone()));
+                                                    } else if !checked && is_inst {
+                                                        if let Some(ii) = installed_idx {
+                                                            delete_idx = Some(ii);
+                                                        }
+                                                    }
+                                                }
+                                                let selected = installed_idx.is_some()
+                                                    && self.selected_product == installed_idx;
+                                                let name_resp = ui.selectable_label(
+                                                    selected,
+                                                    format!("   {}", entry.name),
+                                                );
+                                                if name_resp.clicked() {
+                                                    if let Some(ii) = installed_idx {
+                                                        self.selected_product = Some(ii);
+                                                    }
+                                                }
+                                                if name_resp.double_clicked() {
+                                                    if let Some(ii) = installed_idx {
+                                                        open_idx = Some(ii);
+                                                    }
+                                                }
+                                                ui.label(&entry.vendor);
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    if entry.is_bundle {
+                                                        theme::badge(ui, "BUNDLE", theme::WARNING);
+                                                    } else if entry.formats.is_empty() {
+                                                        ui.label("-");
+                                                    } else {
+                                                        for fmt in &entry.formats {
+                                                            theme::badge(
+                                                                ui,
+                                                                fmt,
+                                                                theme::format_badge_color(fmt),
+                                                            );
+                                                        }
+                                                    }
+                                                });
+                                                ui.label("-");
+                                                match status {
+                                                    github::CatalogInstallStatus::UpToDate => {
+                                                        ui.colored_label(
+                                                            theme::SUCCESS,
+                                                            "✓ Instalado",
+                                                        );
+                                                    }
+                                                    github::CatalogInstallStatus::UpdateAvailable => {
+                                                        ui.horizontal(|ui| {
+                                                            ui.colored_label(
+                                                                theme::WARNING,
+                                                                "↑ Actualiz.",
+                                                            );
+                                                            if ui
+                                                                .add_enabled(
+                                                                    !self.worker_active,
+                                                                    egui::Button::new("↻").small(),
+                                                                )
+                                                                .on_hover_text("Actualizar ahora")
+                                                                .clicked()
+                                                            {
+                                                                update_from_source_req = Some((
+                                                                    repo.clone(),
+                                                                    entry.clone(),
+                                                                ));
+                                                            }
+                                                        });
+                                                    }
+                                                    github::CatalogInstallStatus::Available => {
+                                                        ui.label(
+                                                            egui::RichText::new("Disponible")
+                                                                .weak(),
+                                                        );
+                                                    }
+                                                }
+                                                ui.label(if is_inst { "ADN" } else { "-" });
+                                                ui.monospace(&entry.version);
+                                                ui.monospace(format_size(entry.size_bytes));
+                                                ui.end_row();
+                                            }
                                             TableRow::BundleHeader {
                                                 key,
                                                 indices,
@@ -2873,16 +3318,14 @@ impl InstrumentariumApp {
                                             }
                                             TableRow::Plugin { idx, indented } => {
                                                 let p = &self.products[idx];
-                                                let mut checked =
-                                                    self.selected_products_multi.contains(&p.name);
-                                                if ui.checkbox(&mut checked, "").changed() {
-                                                    if checked {
-                                                        self.selected_products_multi
-                                                            .insert(p.name.clone());
-                                                    } else {
-                                                        self.selected_products_multi
-                                                            .remove(&p.name);
-                                                    }
+                                                let mut inst_checked = true;
+                                                if ui
+                                                    .checkbox(&mut inst_checked, "")
+                                                    .on_hover_text("Desmarcar para desinstalar")
+                                                    .changed()
+                                                    && !inst_checked
+                                                {
+                                                    delete_idx = Some(idx);
                                                 }
                                                 let selected = self.selected_product == Some(idx);
                                                 let display_name = if indented {
@@ -3286,6 +3729,11 @@ impl InstrumentariumApp {
                 },
             );
         });
+
+        if let Some(rr) = reload_repo_req {
+            self.gh_repo_input = rr;
+            self.gh_load_catalog();
+        }
 
         if let Some((u_repo, u_entry)) = update_from_source_req {
             self.gh_update_single_entry(&u_repo, u_entry);

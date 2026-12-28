@@ -630,6 +630,35 @@ mod tests {
     }
 
     #[test]
+    fn test_github_multipart_limit_and_cleanup_reassemble() {
+        // GitHub Releases enforces a strict 2 GiB per-asset ceiling.
+        assert!(github::MAX_PART_BYTES < 2 * 1024 * 1024 * 1024);
+
+        let dir = std::env::temp_dir().join(format!("instr_mp_clean_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("huge.vstpack.zst");
+        let original: Vec<u8> = (0..(310 * 1024)).map(|i| (i % 241) as u8).collect();
+        fs::write(&src, &original).unwrap();
+
+        let max_part = 100 * 1024;
+        let parts = github::split_file_if_needed(&src, max_part).unwrap();
+        assert_eq!(parts.len(), 4);
+        assert!(!src.exists());
+        for p in &parts {
+            assert!(p.exists());
+        }
+
+        let out = dir.join("rebuilt.vstpack.zst");
+        github::reassemble_parts_and_cleanup(&parts, &out, true).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), original);
+        for p in &parts {
+            assert!(!p.exists(), "Part {:?} should be deleted during reassembly", p);
+        }
+
+        safe_remove_path(&dir).unwrap();
+    }
+
+    #[test]
     #[ignore]
     fn test_diagnose_real_prefix() {
         let prefix = detect_wine_prefix();
