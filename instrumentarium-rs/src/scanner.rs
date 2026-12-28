@@ -462,6 +462,8 @@ pub fn scan_installed_plugins(wine_prefix: &Path) -> Vec<PluginProduct> {
             bundle_name: None,
             bundle_size_bytes: 0,
             source_repo: None,
+            installed_at: 0,
+            source_updated_at: None,
             tracked: false,
             receipt_count: 0,
             standalone,
@@ -560,6 +562,8 @@ pub fn scan_installed_plugins(wine_prefix: &Path) -> Vec<PluginProduct> {
                     bundle_name: None,
                     bundle_size_bytes: 0,
                     source_repo: None,
+                    installed_at: 0,
+                    source_updated_at: None,
                     tracked: false,
                     receipt_count: 0,
                     standalone: Some(exe_path.clone()),
@@ -633,6 +637,16 @@ pub fn scan_installed_plugins(wine_prefix: &Path) -> Vec<PluginProduct> {
                 let is_shared = shared_count > 1;
                 if let Some(src) = r.data.source_repo.as_ref().filter(|s| !s.is_empty()) {
                     p.source_repo = Some(src.clone());
+                }
+                let rec_ts = r
+                    .data
+                    .installed_at
+                    .as_u64()
+                    .or_else(|| r.data.installed_at.as_str().and_then(|s| s.parse::<u64>().ok()))
+                    .unwrap_or(0);
+                p.installed_at = p.installed_at.max(rec_ts);
+                if let Some(su) = r.data.source_updated_at {
+                    p.source_updated_at = Some(p.source_updated_at.map_or(su, |old| old.max(su)));
                 }
                 if is_shared && p.bundle_name.is_none() {
                     let bname = if p.vendor != "Desconocido" && !p.vendor.is_empty() {

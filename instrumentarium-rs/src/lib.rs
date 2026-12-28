@@ -36,6 +36,7 @@ mod tests {
             reg_lines_count: 0,
             reg_diff: Vec::new(),
             source_repo: None,
+            source_updated_at: None,
         };
         atomic_write_json(&file, &r).unwrap();
         assert!(file.exists());
@@ -208,6 +209,7 @@ mod tests {
             reg_lines_count: 0,
             reg_diff: Vec::new(),
             source_repo: None,
+            source_updated_at: None,
         };
         atomic_write_json(&src_prefix.join(".vst_tracker/mysynth.json"), &receipt).unwrap();
 
@@ -430,6 +432,7 @@ mod tests {
             reg_lines_count: 0,
             reg_diff: Vec::new(),
             source_repo: None,
+            source_updated_at: None,
         };
         atomic_write_json(&src.join(".vst_tracker/acme_suite.json"), &suite_receipt).unwrap();
 
@@ -546,6 +549,83 @@ mod tests {
         assert!(bat.contains("for /D %%D in (\"drive_c\\*\")"));
         assert!(bat.contains("reg.exe import"));
         assert!(bat.contains("external_drives"));
+        safe_remove_path(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_compare_versions_and_catalog_update_detection() {
+        use std::cmp::Ordering;
+        assert_eq!(github::compare_versions("1.10.0", "1.2.0"), Ordering::Greater);
+        assert_eq!(github::compare_versions("v2.0.0", "2.0"), Ordering::Equal);
+        assert_eq!(github::compare_versions("1.0.0", "1.0.1"), Ordering::Less);
+
+        let dir = std::env::temp_dir().join(format!("instr_upd_det_{}", std::process::id()));
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        let vst3 = src.join("drive_c/Program Files/Common Files/VST3/Acme");
+        fs::create_dir_all(&vst3).unwrap();
+        fs::create_dir_all(dst.join("drive_c/users/bob")).unwrap();
+        fs::write(vst3.join("UpdSynth.vst3"), b"v1").unwrap();
+
+        let src_prods = scan_installed_plugins(&src);
+        let pack = dir.join("updsynth.vstpack");
+        export_vstpack(&src, &src_prods, &pack).unwrap();
+
+        let mut entry = github::GhCatalogEntry {
+            name: String::from("UpdSynth"),
+            vendor: String::from("Acme"),
+            version: String::from("1.0.0"),
+            formats: vec![String::from("VST3")],
+            asset_name: String::from("updsynth.vstpack"),
+            size_bytes: 100,
+            updated_at: 1000,
+            parts: Vec::new(),
+            is_bundle: false,
+            included_plugins: vec![String::from("UpdSynth")],
+        };
+
+        // Not installed -> Available
+        assert_eq!(
+            github::catalog_entry_status(&entry, &scan_installed_plugins(&dst)),
+            github::CatalogInstallStatus::Available
+        );
+
+        // Installed with source_updated_at=1000 and higher installed_at -> UpToDate
+        crate::pack::restore_vstpack_with_metadata(
+            &pack,
+            &dst,
+            Some("stickyfran/vault"),
+            Some(1000),
+        )
+        .unwrap();
+        let installed_after = scan_installed_plugins(&dst);
+        assert_eq!(installed_after[0].source_updated_at, Some(1000));
+        assert_eq!(
+            github::catalog_entry_status(&entry, &installed_after),
+            github::CatalogInstallStatus::UpToDate
+        );
+
+        // Remote timestamp newer than installed_at -> UpdateAvailable
+        let future_ts = installed_after[0].installed_at.saturating_add(500);
+        entry.updated_at = future_ts;
+        assert_eq!(
+            github::catalog_entry_status(&entry, &installed_after),
+            github::CatalogInstallStatus::UpdateAvailable
+        );
+
+        // After updating receipt with future_ts -> UpToDate again
+        crate::pack::restore_vstpack_with_metadata(
+            &pack,
+            &dst,
+            Some("stickyfran/vault"),
+            Some(future_ts),
+        )
+        .unwrap();
+        assert_eq!(
+            github::catalog_entry_status(&entry, &scan_installed_plugins(&dst)),
+            github::CatalogInstallStatus::UpToDate
+        );
+
         safe_remove_path(&dir).unwrap();
     }
 

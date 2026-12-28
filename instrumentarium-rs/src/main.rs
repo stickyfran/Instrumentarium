@@ -863,6 +863,75 @@ impl InstrumentariumApp {
         });
     }
 
+    fn gh_update_single_entry(&mut self, repo: &str, entry: github::GhCatalogEntry) {
+        if self.worker_active {
+            return;
+        }
+        let target_repo = repo.trim().to_string();
+        if target_repo.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.worker_rx = Some(rx);
+        self.worker_active = true;
+        self.cancel_flag.store(false, Ordering::SeqCst);
+        let cancel = Arc::clone(&self.cancel_flag);
+        self.progress = Some(0.0);
+        let prefix = self.wine_prefix.clone();
+        let entry_name = entry.name.clone();
+        self.status_text = format!("Actualizando {} desde {}...", entry_name, target_repo);
+        thread::spawn(move || {
+            let res = github::download_and_install_from_repo(
+                &prefix,
+                &target_repo,
+                &[entry],
+                true,
+                None,
+                &cancel,
+                |p, msg| {
+                    let _ = tx.send(WorkerEvent::Progress(p));
+                    let _ = tx.send(WorkerEvent::Log(msg.to_string()));
+                },
+            );
+            let _ = tx.send(WorkerEvent::RefreshNeeded);
+            match res {
+                Ok(_) => {
+                    let _ = tx.send(WorkerEvent::Finished(format!(
+                        "✓ {} actualizado desde {}",
+                        entry_name, target_repo
+                    )));
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::Log(format!("Error actualizando {}: {}", entry_name, e)));
+                    let _ = tx.send(WorkerEvent::Finished(format!(
+                        "Error actualizando {}: {}",
+                        entry_name, e
+                    )));
+                }
+            }
+        });
+    }
+
+    fn find_cached_update(&self, p: &PluginProduct) -> Option<(String, github::GhCatalogEntry)> {
+        let repo = p.source_repo.as_ref()?;
+        let entries = self.gh_catalog_cache.get(repo)?;
+        let p_lc = p.name.to_lowercase();
+        for (entry, _) in entries {
+            let matches = if !entry.included_plugins.is_empty() {
+                entry.included_plugins.iter().any(|n| n.to_lowercase() == p_lc)
+            } else {
+                entry.name.to_lowercase() == p_lc
+            };
+            if matches
+                && github::catalog_entry_status(entry, &self.products)
+                    == github::CatalogInstallStatus::UpdateAvailable
+            {
+                return Some((repo.clone(), entry.clone()));
+            }
+        }
+        None
+    }
+
     fn gh_download_selected(&mut self, install_after: bool, keep_dir: Option<PathBuf>) {
         if self.worker_active {
             return;
@@ -1986,11 +2055,6 @@ impl InstrumentariumApp {
                             .id_salt("sources_sidebar_scroll")
                             .max_height((full_h - 140.0).max(100.0))
                             .show(ui, |ui| {
-                                let installed_lc: std::collections::HashSet<String> = self
-                                    .products
-                                    .iter()
-                                    .map(|p| p.name.to_lowercase())
-                                    .collect();
                                 for (si, src) in self.config.sources.iter().enumerate() {
                                     let is_active =
                                         self.active_source_view.as_deref() == Some(src.as_str());
@@ -2027,24 +2091,41 @@ impl InstrumentariumApp {
                                             );
                                         });
                                         if let Some(entries) = self.gh_catalog_cache.get(src) {
-                                            let missing = entries
-                                                .iter()
-                                                .filter(|(e, _)| {
-                                                    if !e.included_plugins.is_empty() {
-                                                        !e.included_plugins
-                                                            .iter()
-                                                            .all(|n| installed_lc.contains(&n.to_lowercase()))
-                                                    } else {
-                                                        !installed_lc.contains(&e.name.to_lowercase())
+                                            let mut missing = 0usize;
+                                            let mut updates = 0usize;
+                                            for (e, _) in entries {
+                                                match github::catalog_entry_status(e, &self.products) {
+                                                    github::CatalogInstallStatus::Available => {
+                                                        missing += 1;
                                                     }
-                                                })
-                                                .count();
+                                                    github::CatalogInstallStatus::UpdateAvailable => {
+                                                        updates += 1;
+                                                    }
+                                                    github::CatalogInstallStatus::UpToDate => {}
+                                                }
+                                            }
                                             ui.horizontal(|ui| {
                                                 ui.add_space(6.0);
-                                                ui.label(egui::RichText::new(format!("{} items", entries.len())).small().weak());
+                                                ui.label(
+                                                    egui::RichText::new(format!("{} items", entries.len()))
+                                                        .small()
+                                                        .weak(),
+                                                );
+                                                if updates > 0 {
+                                                    theme::badge(
+                                                        ui,
+                                                        &format!("↑ {} actualiz.", updates),
+                                                        theme::WARNING,
+                                                    );
+                                                }
                                                 if missing > 0 {
-                                                    theme::badge(ui, &format!("{} nuevos", missing), theme::ACCENT_SOFT);
-                                                } else if !entries.is_empty() {
+                                                    theme::badge(
+                                                        ui,
+                                                        &format!("{} nuevos", missing),
+                                                        theme::ACCENT_SOFT,
+                                                    );
+                                                }
+                                                if missing == 0 && updates == 0 && !entries.is_empty() {
                                                     theme::badge(ui, "✓ al día", theme::SUCCESS);
                                                 }
                                             });
@@ -2268,11 +2349,7 @@ impl InstrumentariumApp {
                 }
             });
         } else {
-            let installed_names: std::collections::HashSet<String> = self
-                .products
-                .iter()
-                .map(|p| p.name.to_lowercase())
-                .collect();
+            let mut single_update_req: Option<github::GhCatalogEntry> = None;
             ui.horizontal(|ui| {
                 ui.label("Filtrar:");
                 ui.add(
@@ -2291,15 +2368,14 @@ impl InstrumentariumApp {
                 }
                 if ui.small_button("Solo faltantes").clicked() {
                     for (entry, sel) in &mut self.gh_catalog_entries {
-                        let all_present = if !entry.included_plugins.is_empty() {
-                            entry
-                                .included_plugins
-                                .iter()
-                                .all(|n| installed_names.contains(&n.to_lowercase()))
-                        } else {
-                            installed_names.contains(&entry.name.to_lowercase())
-                        };
-                        *sel = !all_present;
+                        *sel = github::catalog_entry_status(entry, &self.products)
+                            == github::CatalogInstallStatus::Available;
+                    }
+                }
+                if ui.small_button("Solo actualizaciones").clicked() {
+                    for (entry, sel) in &mut self.gh_catalog_entries {
+                        *sel = github::catalog_entry_status(entry, &self.products)
+                            == github::CatalogInstallStatus::UpdateAvailable;
                     }
                 }
                 if ui.small_button("Ninguno").clicked() {
@@ -2351,14 +2427,7 @@ impl InstrumentariumApp {
                                     {
                                         continue;
                                     }
-                                    let is_inst = if !entry.included_plugins.is_empty() {
-                                        entry
-                                            .included_plugins
-                                            .iter()
-                                            .all(|n| installed_names.contains(&n.to_lowercase()))
-                                    } else {
-                                        installed_names.contains(&entry.name.to_lowercase())
-                                    };
+                                    let status = github::catalog_entry_status(entry, &self.products);
                                     ui.checkbox(sel, "");
                                     ui.label(&entry.name);
                                     ui.label(&entry.vendor);
@@ -2378,13 +2447,33 @@ impl InstrumentariumApp {
                                         );
                                     }
                                     ui.monospace(format_size(entry.size_bytes));
-                                    if is_inst {
-                                        ui.colored_label(
-                                            egui::Color32::from_rgb(74, 222, 128),
-                                            "✓ Ya instalado",
-                                        );
-                                    } else {
-                                        ui.label("Disponible");
+                                    match status {
+                                        github::CatalogInstallStatus::UpToDate => {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(74, 222, 128),
+                                                "✓ Ya instalado",
+                                            );
+                                        }
+                                        github::CatalogInstallStatus::UpdateAvailable => {
+                                            ui.horizontal(|ui| {
+                                                ui.colored_label(
+                                                    theme::WARNING,
+                                                    "↑ Actualización",
+                                                );
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.worker_active,
+                                                        egui::Button::new("↻ Actualizar").small(),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    single_update_req = Some(entry.clone());
+                                                }
+                                            });
+                                        }
+                                        github::CatalogInstallStatus::Available => {
+                                            ui.label("Disponible");
+                                        }
                                     }
                                     ui.end_row();
                                 }
@@ -2398,15 +2487,16 @@ impl InstrumentariumApp {
                     .gh_catalog_entries
                     .iter()
                     .filter(|(entry, _)| {
-                        let all_present = if !entry.included_plugins.is_empty() {
-                            entry
-                                .included_plugins
-                                .iter()
-                                .all(|n| installed_names.contains(&n.to_lowercase()))
-                        } else {
-                            installed_names.contains(&entry.name.to_lowercase())
-                        };
-                        !all_present
+                        github::catalog_entry_status(entry, &self.products)
+                            == github::CatalogInstallStatus::Available
+                    })
+                    .count();
+                let updates_count = self
+                    .gh_catalog_entries
+                    .iter()
+                    .filter(|(entry, _)| {
+                        github::catalog_entry_status(entry, &self.products)
+                            == github::CatalogInstallStatus::UpdateAvailable
                     })
                     .count();
                 if self.worker_active {
@@ -2414,6 +2504,21 @@ impl InstrumentariumApp {
                         self.cancel_flag.store(true, Ordering::SeqCst);
                     }
                 } else {
+                    if updates_count > 0
+                        && ui
+                            .add(theme::primary_button(format!(
+                                "↻ Actualizar Todos ({})",
+                                updates_count
+                            )))
+                            .clicked()
+                    {
+                        for (entry, sel) in &mut self.gh_catalog_entries {
+                            *sel = github::catalog_entry_status(entry, &self.products)
+                                == github::CatalogInstallStatus::UpdateAvailable;
+                        }
+                        self.gh_catalog_repo = repo.to_string();
+                        self.gh_download_selected(true, None);
+                    }
                     if ui
                         .add_enabled(
                             missing_count > 0,
@@ -2425,15 +2530,8 @@ impl InstrumentariumApp {
                         .clicked()
                     {
                         for (entry, sel) in &mut self.gh_catalog_entries {
-                            let all_present = if !entry.included_plugins.is_empty() {
-                                entry
-                                    .included_plugins
-                                    .iter()
-                                    .all(|n| installed_names.contains(&n.to_lowercase()))
-                            } else {
-                                installed_names.contains(&entry.name.to_lowercase())
-                            };
-                            *sel = !all_present;
+                            *sel = github::catalog_entry_status(entry, &self.products)
+                                == github::CatalogInstallStatus::Available;
                         }
                         self.gh_catalog_repo = repo.to_string();
                         self.gh_download_selected(true, None);
@@ -2462,6 +2560,9 @@ impl InstrumentariumApp {
                     }
                 }
             });
+            if let Some(entry) = single_update_req {
+                self.gh_update_single_entry(repo, entry);
+            }
         }
 
         if self.worker_active || !self.logs.is_empty() {
@@ -2633,6 +2734,7 @@ impl InstrumentariumApp {
         let mut bridge_idx: Option<usize> = None;
         let mut upload_idx: Option<usize> = None;
         let mut goto_source: Option<String> = None;
+        let mut update_from_source_req: Option<(String, github::GhCatalogEntry)> = None;
 
         let panel_height = (ui.available_height() - 50.0).max(220.0);
         let total_w = ui.available_width().max(480.0);
@@ -2798,12 +2900,20 @@ impl InstrumentariumApp {
                                                 } else {
                                                     format_size(p.size_bytes)
                                                 };
-                                                let src_short = p
+                                                let cached_upd = self.find_cached_update(p);
+                                                let src_base = p
                                                     .source_repo
                                                     .as_deref()
                                                     .map(|s| s.split('/').next_back().unwrap_or(s))
                                                     .unwrap_or("Local");
-                                                let src_color = if p.source_repo.is_some() {
+                                                let src_short = if cached_upd.is_some() {
+                                                    format!("{} ↑", src_base)
+                                                } else {
+                                                    src_base.to_string()
+                                                };
+                                                let src_color = if cached_upd.is_some() {
+                                                    Some(theme::WARNING)
+                                                } else if p.source_repo.is_some() {
                                                     Some(theme::ACCENT_SOFT)
                                                 } else {
                                                     None
@@ -2864,6 +2974,13 @@ impl InstrumentariumApp {
                                                                 open_idx = Some(idx);
                                                                 ui.close_menu();
                                                             }
+                                                            if let Some((u_repo, u_entry)) = &cached_upd {
+                                                                if ui.button("↻ Actualizar desde Source").clicked() {
+                                                                    update_from_source_req =
+                                                                        Some((u_repo.clone(), u_entry.clone()));
+                                                                    ui.close_menu();
+                                                                }
+                                                            }
                                                             if ui.button("Subir a Source...").clicked() {
                                                                 upload_idx = Some(idx);
                                                                 ui.close_menu();
@@ -2923,7 +3040,7 @@ impl InstrumentariumApp {
                                                 } else {
                                                     ui.label("-");
                                                 }
-                                                cell_interact(ui, src_short, false, src_color, p.source_repo.as_deref());
+                                                cell_interact(ui, &src_short, false, src_color, p.source_repo.as_deref());
                                                 cell_interact(ui, &track_str, false, None, None);
                                                 cell_interact(ui, &p.version, true, None, None);
                                                 cell_interact(ui, &size_str, true, None, size_tip.as_deref());
@@ -3014,6 +3131,17 @@ impl InstrumentariumApp {
                                             ui.horizontal_wrapped(|ui| {
                                                 if ui.button("Ver Detalles / ADN").clicked() {
                                                     open_idx = Some(sel_idx);
+                                                }
+                                                if let Some((u_repo, u_entry)) = self.find_cached_update(&p) {
+                                                    if ui
+                                                        .add_enabled(
+                                                            !self.worker_active,
+                                                            theme::primary_button("↻ Actualizar desde Source"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        update_from_source_req = Some((u_repo, u_entry));
+                                                    }
                                                 }
                                                 if ui.add(theme::primary_button("Subir a Source...")).clicked() {
                                                     upload_idx = Some(sel_idx);
@@ -3158,6 +3286,10 @@ impl InstrumentariumApp {
                 },
             );
         });
+
+        if let Some((u_repo, u_entry)) = update_from_source_req {
+            self.gh_update_single_entry(&u_repo, u_entry);
+        }
 
         if let Some(sr) = goto_source {
             self.active_source_view = Some(sr.clone());

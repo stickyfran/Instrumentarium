@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::models::{ExportFormat, PluginProduct};
-use crate::pack::{export_vstpack_with_options, restore_vstpack_with_source, unix_now};
+use crate::pack::{export_vstpack_with_options, restore_vstpack_with_metadata, unix_now};
 use crate::scanner::clean_stem;
 use crate::tools::{atomic_write_json, cmd_no_window, effective_temp_dir, safe_remove_path};
 
@@ -27,6 +27,97 @@ pub const VAULT_RELEASE_TAG: &str = "vstpack-vault";
 pub const CATALOG_ASSET_NAME: &str = "catalog.json";
 /// Conservative chunk threshold under GitHub Releases' 2 GiB per-asset limit.
 pub const MAX_PART_BYTES: u64 = 1_850_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogInstallStatus {
+    Available,
+    UpToDate,
+    UpdateAvailable,
+}
+
+/// Compares dotted/dashed version strings segment-by-segment, comparing numeric
+/// segments as `u64` (so `1.10.0 > 1.2.0`) and falling back to ASCII-CI text.
+pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let norm = |s: &str| -> Vec<String> {
+        s.trim()
+            .trim_start_matches(['v', 'V'])
+            .split(['.', '-', '_', ' '])
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let pa = norm(a);
+    let pb = norm(b);
+    let max_len = pa.len().max(pb.len());
+    for i in 0..max_len {
+        let sa = pa.get(i).map(String::as_str).unwrap_or("0");
+        let sb = pb.get(i).map(String::as_str).unwrap_or("0");
+        let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
+            (Ok(na), Ok(nb)) => na.cmp(&nb),
+            _ => sa.to_lowercase().cmp(&sb.to_lowercase()),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Determines whether a catalog entry is missing locally (`Available`),
+/// installed and current (`UpToDate`), or has a newer version/timestamp on the
+/// remote Source (`UpdateAvailable`).
+pub fn catalog_entry_status(
+    entry: &GhCatalogEntry,
+    installed: &[PluginProduct],
+) -> CatalogInstallStatus {
+    let target_names: Vec<String> = if !entry.included_plugins.is_empty() {
+        entry
+            .included_plugins
+            .iter()
+            .map(|n| n.to_lowercase())
+            .collect()
+    } else {
+        vec![entry.name.to_lowercase()]
+    };
+
+    let mut matched: Vec<&PluginProduct> = Vec::new();
+    for tname in &target_names {
+        let Some(p) = installed.iter().find(|p| p.name.to_lowercase() == *tname) else {
+            return CatalogInstallStatus::Available;
+        };
+        matched.push(p);
+    }
+    if matched.is_empty() {
+        return CatalogInstallStatus::Available;
+    }
+
+    if entry.updated_at > 0 {
+        let min_local_ts = matched
+            .iter()
+            .map(|p| p.source_updated_at.unwrap_or(0).max(p.installed_at))
+            .min()
+            .unwrap_or(0);
+        if entry.updated_at > min_local_ts {
+            return CatalogInstallStatus::UpdateAvailable;
+        }
+    }
+
+    if !entry.is_bundle && matched.len() == 1 {
+        let rv = entry.version.trim();
+        let lv = matched[0].version.trim();
+        if !rv.is_empty()
+            && rv != "-"
+            && !lv.is_empty()
+            && lv != "-"
+            && compare_versions(rv, lv) == std::cmp::Ordering::Greater
+        {
+            return CatalogInstallStatus::UpdateAvailable;
+        }
+    }
+
+    CatalogInstallStatus::UpToDate
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct GhCatalogEntry {
@@ -1065,7 +1156,9 @@ pub fn download_and_install_from_repo<F: Fn(f32, &str)>(
                         entry.name
                     ),
                 );
-                let install_res = restore_vstpack_with_source(&pack_path, wine_prefix, Some(repo));
+                let src_ts = (entry.updated_at > 0).then_some(entry.updated_at);
+                let install_res =
+                    restore_vstpack_with_metadata(&pack_path, wine_prefix, Some(repo), src_ts);
                 if keep_dir.is_none() {
                     let _ = fs::remove_file(&pack_path);
                 }

@@ -1298,6 +1298,7 @@ pub fn inject_manual_dna(
         reg_lines_count: reg_lines.len(),
         reg_diff: reg_lines,
         source_repo: None,
+        source_updated_at: None,
     };
     atomic_write_json(&receipt_path, &receipt)
 }
@@ -1623,6 +1624,7 @@ fn install_local_path_dyn(
                 reg_lines_count: reg_lines.len(),
                 reg_diff: reg_lines.clone(),
                 source_repo: None,
+                source_updated_at: None,
             };
             let _ = atomic_write_json(&receipt_path, &receipt);
             log(&format!(
@@ -1689,6 +1691,7 @@ fn install_local_path_dyn(
         reg_lines_count: 0,
         reg_diff: Vec::new(),
         source_repo: None,
+        source_updated_at: None,
     };
     atomic_write_json(&receipt_path, &receipt).map_err(|e| e.to_string())?;
     #[cfg(not(target_os = "windows"))]

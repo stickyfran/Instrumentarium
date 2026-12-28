@@ -58,14 +58,14 @@ También existe el script de Inno Setup [`instrumentarium-rs/windows/installer.i
 
 ## Servidor MCP (`instrumentarium-mcp`)
 
-El servidor MCP expone **31 herramientas** vía `stdio` (JSON-RPC 2.0, protocolo `2024-11-05`) cubriendo el 100% de las capacidades de Instrumentarium:
+El servidor MCP expone **32 herramientas** vía `stdio` (JSON-RPC 2.0, protocolo `2024-11-05`) cubriendo el 100% de las capacidades de Instrumentarium:
 
 | Categoría | Herramientas |
 | :--- | :--- |
 | **Sistema y Configuración (5)** | `get_system_info`, `get_config`, `set_config`, `list_wine_prefixes`, `set_active_prefix` |
 | **Plugins, ADN y Standalone (10)** | `list_installed_plugins`, `get_plugin_details`, `delete_plugin`, `list_standalone_apps`, `launch_standalone`, `create_linux_bridge`, `capture_snapshot_start`, `capture_snapshot_finish`, `inject_manual_dna`, `remove_receipt` |
 | **Instalación Local y VSTPacks (5)** | `install_local_file`, `export_vstpack`, `inspect_vstpack`, `restore_vstpack`, `merge_vstpacks` |
-| **Sources Git / GitHub (7)** | `list_sources`, `add_source`, `remove_source`, `create_source_repo`, `get_source_catalog`, `install_from_source`, `upload_to_source` |
+| **Sources Git / GitHub (8)** | `list_sources`, `add_source`, `remove_source`, `create_source_repo`, `get_source_catalog`, `check_source_updates`, `install_from_source`, `upload_to_source` |
 | **Wine / Hosts / Reglas (4)** | `manage_hosts`, `manage_prefix_rules`, `run_winetricks`, `kill_wineserver` |
 
 ### Ejemplo de configuración (`mcp_config.json`)

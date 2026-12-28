@@ -20,6 +20,8 @@ pub struct PluginProduct {
     pub bundle_name: Option<String>,
     pub bundle_size_bytes: u64,
     pub source_repo: Option<String>,
+    pub installed_at: u64,
+    pub source_updated_at: Option<u64>,
     pub tracked: bool,
     pub receipt_count: usize,
     pub standalone: Option<PathBuf>,
@@ -53,6 +55,8 @@ pub struct Receipt {
     pub reg_diff: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_updated_at: Option<u64>,
 }
 
 #[derive(Clone)]

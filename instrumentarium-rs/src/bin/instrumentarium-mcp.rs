@@ -1,6 +1,7 @@
 use instrumentarium_rs::github::{
-    create_vault_repo, download_and_install_from_repo, fetch_repo_catalog, normalize_repo_spec,
-    set_runtime_token, upload_products_to_repo, GhCatalogEntry,
+    catalog_entry_status, create_vault_repo, download_and_install_from_repo, fetch_repo_catalog,
+    normalize_repo_spec, set_runtime_token, upload_products_to_repo, CatalogInstallStatus,
+    GhCatalogEntry,
 };
 use instrumentarium_rs::models::{AppConfig, ExportFormat, PluginProduct, PrefixRule};
 use instrumentarium_rs::pack::{
@@ -326,17 +327,30 @@ fn tools_schema() -> Value {
         },
         {
             "name": "install_from_source",
-            "description": "Downloads (and optionally installs) plugins from a GitHub source repository.",
+            "description": "Downloads (and optionally installs/updates) plugins from a GitHub source repository.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "repo": { "type": "string" },
                     "names": { "type": "array", "items": { "type": "string" } },
                     "only_missing": { "type": "boolean" },
+                    "only_updates": { "type": "boolean", "description": "When true, process only entries with a newer remote version/timestamp." },
+                    "include_updates": { "type": "boolean", "description": "When only_missing is true, also include updates (default true)." },
                     "install_after": { "type": "boolean", "description": "Default true; set false to only download." },
                     "download_dir": { "type": "string", "description": "Optional directory to keep downloaded archives." }
                 },
                 "required": ["repo"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "check_source_updates",
+            "description": "Checks one GitHub source (or all configured sources if repo is omitted) for plugins with newer remote versions or timestamps.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string", "description": "Optional GitHub repo URL or owner/repo." }
+                },
                 "additionalProperties": false
             }
         },
@@ -966,16 +980,84 @@ fn call_tool(name: &str, args: &Value, state: &mut McpState) -> Value {
                 return err_result("Missing required parameter: repo");
             };
             let repo = normalize_repo_spec(raw_repo);
+            let installed = scan_installed_plugins(&prefix);
             match fetch_repo_catalog(&repo) {
-                Ok(cat) => ok_result(json!({
-                    "repo": repo,
-                    "format": cat.format,
-                    "updated_at": cat.updated_at,
-                    "count": cat.entries.len(),
-                    "entries": cat.entries
-                })),
+                Ok(cat) => {
+                    let mut missing_count = 0usize;
+                    let mut updates_available_count = 0usize;
+                    let enriched: Vec<Value> = cat
+                        .entries
+                        .into_iter()
+                        .map(|e| {
+                            let st = match catalog_entry_status(&e, &installed) {
+                                CatalogInstallStatus::Available => {
+                                    missing_count += 1;
+                                    "available"
+                                }
+                                CatalogInstallStatus::UpdateAvailable => {
+                                    updates_available_count += 1;
+                                    "update_available"
+                                }
+                                CatalogInstallStatus::UpToDate => "up_to_date",
+                            };
+                            let mut obj = serde_json::to_value(&e).unwrap_or(json!({}));
+                            if let Some(map) = obj.as_object_mut() {
+                                map.insert("status".to_string(), json!(st));
+                            }
+                            obj
+                        })
+                        .collect();
+                    ok_result(json!({
+                        "repo": repo,
+                        "format": cat.format,
+                        "updated_at": cat.updated_at,
+                        "count": enriched.len(),
+                        "missing_count": missing_count,
+                        "updates_available_count": updates_available_count,
+                        "entries": enriched
+                    }))
+                }
                 Err(e) => err_result(e),
             }
+        }
+        "check_source_updates" => {
+            let repos: Vec<String> = if let Some(raw) = args.get("repo").and_then(Value::as_str) {
+                vec![normalize_repo_spec(raw)]
+            } else {
+                cfg.sources.clone()
+            };
+            if repos.is_empty() {
+                return ok_result(json!({ "updates_count": 0, "updates": [], "errors": [] }));
+            }
+            let installed = scan_installed_plugins(&prefix);
+            let mut updates = Vec::new();
+            let mut errors = Vec::new();
+            for repo in repos {
+                match fetch_repo_catalog(&repo) {
+                    Ok(cat) => {
+                        for e in cat.entries {
+                            if catalog_entry_status(&e, &installed)
+                                == CatalogInstallStatus::UpdateAvailable
+                            {
+                                updates.push(json!({
+                                    "repo": repo,
+                                    "name": e.name,
+                                    "remote_version": e.version,
+                                    "updated_at": e.updated_at,
+                                    "asset_name": e.asset_name,
+                                    "size_bytes": e.size_bytes
+                                }));
+                            }
+                        }
+                    }
+                    Err(e) => errors.push(json!({ "repo": repo, "error": e })),
+                }
+            }
+            ok_result(json!({
+                "updates_count": updates.len(),
+                "updates": updates,
+                "errors": errors
+            }))
         }
         "install_from_source" => {
             let Some(raw_repo) = args.get("repo").and_then(Value::as_str) else {
@@ -995,10 +1077,18 @@ fn call_tool(name: &str, args: &Value, state: &mut McpState) -> Value {
                         .map(|s| s.to_lowercase())
                         .collect()
                 });
+            let only_updates = args
+                .get("only_updates")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let only_missing = args
                 .get("only_missing")
                 .and_then(Value::as_bool)
-                .unwrap_or(requested.is_none());
+                .unwrap_or(requested.is_none() && !only_updates);
+            let include_updates = args
+                .get("include_updates")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             let install_after = args
                 .get("install_after")
                 .and_then(Value::as_bool)
@@ -1009,10 +1099,7 @@ fn call_tool(name: &str, args: &Value, state: &mut McpState) -> Value {
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from);
 
-            let installed_lc: HashSet<String> = scan_installed_plugins(&prefix)
-                .into_iter()
-                .map(|p| p.name.to_lowercase())
-                .collect();
+            let installed = scan_installed_plugins(&prefix);
 
             let chosen: Vec<GhCatalogEntry> = catalog
                 .entries
@@ -1025,15 +1112,13 @@ fn call_tool(name: &str, args: &Value, state: &mut McpState) -> Value {
                             return false;
                         }
                     }
+                    let st = catalog_entry_status(e, &installed);
+                    if only_updates {
+                        return st == CatalogInstallStatus::UpdateAvailable;
+                    }
                     if only_missing && install_after {
-                        let all_present = if !e.included_plugins.is_empty() {
-                            e.included_plugins
-                                .iter()
-                                .all(|n| installed_lc.contains(&n.to_lowercase()))
-                        } else {
-                            installed_lc.contains(&e.name.to_lowercase())
-                        };
-                        return !all_present;
+                        return st == CatalogInstallStatus::Available
+                            || (include_updates && st == CatalogInstallStatus::UpdateAvailable);
                     }
                     true
                 })
@@ -1330,7 +1415,7 @@ mod tests {
         let list_req = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} });
         let list_resp = handle_jsonrpc_request(&list_req, &mut state).unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 31);
+        assert_eq!(tools.len(), 32);
     }
 
     #[test]
@@ -1349,6 +1434,7 @@ mod tests {
             "get_system_info",
             "list_installed_plugins",
             "list_standalone_apps",
+            "check_source_updates",
         ];
         for t in &tools {
             let name = t["name"].as_str().expect("tool name must be string");

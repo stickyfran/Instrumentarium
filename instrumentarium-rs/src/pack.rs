@@ -488,8 +488,23 @@ pub fn restore_vstpack_with_source(
     wine_prefix: &Path,
     source_repo: Option<&str>,
 ) -> Result<usize, String> {
+    restore_vstpack_with_metadata(pack_path, wine_prefix, source_repo, None)
+}
+
+pub fn restore_vstpack_with_metadata(
+    pack_path: &Path,
+    wine_prefix: &Path,
+    source_repo: Option<&str>,
+    source_updated_at: Option<u64>,
+) -> Result<usize, String> {
     let (file, tmp_cleanup) = open_pack_zip(pack_path)?;
-    let result = restore_vstpack_inner(file, pack_path, wine_prefix, source_repo);
+    let result = restore_vstpack_inner(
+        file,
+        pack_path,
+        wine_prefix,
+        source_repo,
+        source_updated_at,
+    );
     if let Some(t) = tmp_cleanup {
         let _ = fs::remove_file(t);
     }
@@ -551,6 +566,7 @@ fn restore_vstpack_inner(
     pack_path: &Path,
     wine_prefix: &Path,
     source_repo: Option<&str>,
+    source_updated_at: Option<u64>,
 ) -> Result<usize, String> {
     let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
     let base_real = if cfg!(target_os = "windows") {
@@ -704,6 +720,7 @@ fn restore_vstpack_inner(
                     reg_lines_count: restored_reg_lines.len(),
                     reg_diff: restored_reg_lines.clone(),
                     source_repo: source_repo.map(str::to_string),
+                    source_updated_at,
                 };
                 let _ = atomic_write_json(&receipt_path, &receipt);
             }
@@ -721,6 +738,7 @@ fn restore_vstpack_inner(
                 reg_lines_count: restored_reg_lines.len(),
                 reg_diff: restored_reg_lines,
                 source_repo: source_repo.map(str::to_string),
+                source_updated_at,
             };
             let _ = atomic_write_json(&receipt_path, &receipt);
         }
