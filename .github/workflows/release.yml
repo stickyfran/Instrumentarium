@@ -6,16 +6,29 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
   build-linux:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x64
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - name: Install Linux GUI dependencies
         run: |
           sudo apt-get update
@@ -25,36 +38,77 @@ jobs:
         run: cargo test
       - name: Build release binaries
         working-directory: instrumentarium-rs
-        run: cargo build --release --bins
-      - name: Upload Linux artifacts
+        run: cargo build --release --bins --target ${{ matrix.target }}
+      - name: Package tarball
+        run: |
+          tar -czf instrumentarium-linux-${{ matrix.arch }}.tar.gz \
+            -C instrumentarium-rs/target/${{ matrix.target }}/release \
+            instrumentarium-rs instrumentarium-mcp
+      - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:
-          name: instrumentarium-linux-x64
-          path: |
-            instrumentarium-rs/target/release/instrumentarium-rs
-            instrumentarium-rs/target/release/instrumentarium-mcp
+          name: instrumentarium-linux-${{ matrix.arch }}
+          path: instrumentarium-linux-${{ matrix.arch }}.tar.gz
 
   build-windows:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            arch: x64
+            target: x86_64-pc-windows-msvc
+            inno_arch: x64compatible
+          - runner: windows-11-arm
+            arch: arm64
+            target: aarch64-pc-windows-msvc
+            inno_arch: arm64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: stable-x86_64-pc-windows-gnu
-      - name: Build release binaries (Windows)
+          targets: ${{ matrix.target }}
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+      - name: Build release binaries (Windows ${{ matrix.arch }})
         working-directory: instrumentarium-rs
-        run: cargo build --release --bins
-      - name: Build Inno Setup installer
+        run: cargo build --release --bins --target ${{ matrix.target }}
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Force `
+            -Path "instrumentarium-rs/target/${{ matrix.target }}/release/instrumentarium-rs.exe", `
+                  "instrumentarium-rs/target/${{ matrix.target }}/release/instrumentarium-mcp.exe" `
+            -DestinationPath "instrumentarium-windows-${{ matrix.arch }}.zip"
+      - name: Ensure Inno Setup and build installer
+        shell: pwsh
         working-directory: instrumentarium-rs
-        run: iscc windows\installer.iss
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            if (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
+              $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            } else {
+              choco install innosetup -y --no-progress
+              $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            }
+          } else {
+            $isccPath = $iscc.Source
+          }
+          & $isccPath `
+            "/DMyAppArch=${{ matrix.arch }}" `
+            "/DMyInnoArch=${{ matrix.inno_arch }}" `
+            "/DBinDir=..\target\${{ matrix.target }}\release" `
+            "windows\installer.iss"
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: instrumentarium-windows-x64
+          name: instrumentarium-windows-${{ matrix.arch }}
           path: |
-            instrumentarium-rs/target/release/instrumentarium-rs.exe
-            instrumentarium-rs/target/release/instrumentarium-mcp.exe
-            instrumentarium-rs/windows/Output/Instrumentarium-Setup.exe
+            instrumentarium-windows-${{ matrix.arch }}.zip
+            instrumentarium-rs/windows/Output/Instrumentarium-*-windows-${{ matrix.arch }}-Setup.exe
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -64,9 +118,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+      - name: List release assets
+        run: find artifacts -type f | sort
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          name: Instrumentarium ${{ github.ref_name }}
+          generate_release_notes: true
           files: |
             artifacts/instrumentarium-linux-x64/*
+            artifacts/instrumentarium-linux-arm64/*
             artifacts/instrumentarium-windows-x64/*
+            artifacts/instrumentarium-windows-arm64/*

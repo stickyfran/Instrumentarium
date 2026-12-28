@@ -1,6 +1,17 @@
 ; Instrumentarium Inno Setup Installer Script
 #define MyAppName "Instrumentarium"
-#define MyAppVersion "0.1.0"
+#ifndef MyAppVersion
+#define MyAppVersion "0.9.0"
+#endif
+#ifndef MyAppArch
+#define MyAppArch "x64"
+#endif
+#ifndef MyInnoArch
+#define MyInnoArch "x64compatible"
+#endif
+#ifndef BinDir
+#define BinDir "..\target\release"
+#endif
 #define MyAppPublisher "stickyfran"
 #define MyAppURL "https://github.com/stickyfran/Instrumentarium"
 #define MyAppExeName "instrumentarium-rs.exe"
@@ -16,13 +27,13 @@ AppSupportURL={#MyAppURL}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 PrivilegesRequired=admin
-OutputBaseFilename=Instrumentarium-Setup
+OutputBaseFilename=Instrumentarium-{#MyAppVersion}-windows-{#MyAppArch}-Setup
 SetupIconFile=instrumentarium.ico
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed={#MyInnoArch}
+ArchitecturesInstallIn64BitMode={#MyInnoArch}
 ChangesAssociations=yes
 
 [Languages]
@@ -30,8 +41,8 @@ Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
-Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\{#MyMcpExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinDir}\{#MyMcpExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "instrumentarium.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
